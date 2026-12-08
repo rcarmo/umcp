@@ -24,6 +24,7 @@ with a handful of runnable examples in [`examples/`](examples/).
 * [Requirements](#-requirements)
 * [Installation](#-installation)
 * [Quick start](#-quick-start)
+* [Generate an MCP server from OpenAPI](#-generate-an-mcp-server-from-openapi)
 * [Transports](#-transports)
 * [Architecture](#%EF%B8%8F-architecture)
 * [Getting started tutorial](#-getting-started-tutorial)
@@ -55,7 +56,8 @@ with a handful of runnable examples in [`examples/`](examples/).
 - ✅ Strict argument validation (`additionalProperties: false`, unknown-arg rejection, type coercion for stringy clients)
 - ✅ Prompt templates for reusable, structured interactions
 - ✅ Both synchronous and asynchronous implementations -- pick by I/O shape (local disk vs. network)
-- ✅ Zero third-party dependencies
+- ✅ OpenAPI 3 and Swagger 2 servers with progressive tool disclosure and generated prompts
+- ✅ Zero third-party dependencies (PyYAML is optional for YAML specifications)
 
 ---
 
@@ -74,7 +76,11 @@ python -m py_compile umcp.py aioumcp.py umcp_shared.py
 ```
 
 No additional packages required -- `umcp` uses only the Python
-standard library.
+standard library. Install `umcp[yaml]` if an OpenAPI document is YAML:
+
+```bash
+pip install 'umcp[yaml]'
+```
 
 ---
 
@@ -100,6 +106,24 @@ echo '{"jsonrpc": "2.0", "method": "tools/list", "id": 1}' \
 echo '{"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "add", "arguments": {"a": 5, "b": 3}}, "id": 1}' \
   | python ./examples/calculator_server.py
 ```
+
+---
+
+## 🔌 Generate an MCP server from OpenAPI
+
+`OpenAPIMCPServer` and `AsyncOpenAPIMCPServer` turn an OpenAPI 3 or Swagger 2 description into an MCP server at start-up. Progressive disclosure is the default, so clients first see five search and description tools rather than every operation in a large API.
+
+```bash
+umcp-openapi \
+  --spec https://api.example.test/openapi.yaml \
+  --base-url https://api.example.test \
+  --bearer-env API_TOKEN \
+  --read-only
+```
+
+The schema supplies tools, argument validation, HTTP request encoding, search terms and prompts. Subclasses can add API authentication, scalar conversion or response unwrapping without writing an operation list. `umcp_openapi.py` remains API-agnostic; `umcp_apidoc.py` is a separate converter for the schema-tree format used by Proxmox API viewers.
+
+Runnable prototypes are in [`examples/proxmox_server.py`](examples/proxmox_server.py) and [`examples/portainer_server.py`](examples/portainer_server.py). See [`docs/OPENAPI.md`](docs/OPENAPI.md) for subclassing, converters, disclosure behaviour, prompt generation and request controls.
 
 ---
 
@@ -817,6 +841,7 @@ if __name__ == "__main__":
 
 ## 📚 Further reading
 
+* [`docs/OPENAPI.md`](docs/OPENAPI.md) -- generating MCP tools and prompts from API descriptions.
 * [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) -- design notes:
   transports, sync vs. async rationale, schema generation, annotation
   inference, what's deliberately not included.

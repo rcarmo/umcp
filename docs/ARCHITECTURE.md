@@ -15,6 +15,8 @@ see [`PROMPTS.md`](PROMPTS.md).
 
 [mcp]: https://modelcontextprotocol.io
 
+`umcp_openapi.py` adds a schema-generated layer on top of both base classes. `APISpec` normalises OpenAPI 3, Swagger 2 and converted formats. A shared mixin supplies search, progressive disclosure, generated prompts and request encoding; `OpenAPIMCPServer` and `AsyncOpenAPIMCPServer` keep the same behaviour while selecting the matching base transport. The generic layer does not contain API-specific operation names or vocabulary. Separate converters and examples handle formats such as Proxmox's `apidoc.js`. See [`OPENAPI.md`](OPENAPI.md).
+
 ## Two implementations, one shape
 
 `umcp.py` and `aioumcp.py` are kept in deliberate parity. They expose
