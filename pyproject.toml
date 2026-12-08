@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "umcp"
-version = "0.3.0"
+version = "0.3.1"
 description = "Lightweight zero-dependency Model Context Protocol (MCP) server in pure Python."
 readme = "readme.md"
 license = "MIT"
@@ -20,7 +20,7 @@ classifiers = [
 ]
 
 [tool.setuptools]
-py-modules = ["umcp", "aioumcp", "umcp_shared", "umcp_openapi", "umcp_apidoc"]
+py-modules = ["umcp", "aioumcp", "umcp_shared", "umcp_openapi", "umcp_apidoc", "umcp_openapi_hub"]
 
 [project.optional-dependencies]
 yaml = ["PyYAML>=6"]
@@ -45,7 +45,7 @@ filterwarnings = [
 
 [tool.coverage.run]
 branch = true
-source = ["umcp", "aioumcp", "umcp_shared", "umcp_openapi", "umcp_apidoc"]
+source = ["umcp", "aioumcp", "umcp_shared", "umcp_openapi", "umcp_apidoc", "umcp_openapi_hub"]
 omit = ["tests/*", "examples/*"]
 
 [tool.coverage.report]

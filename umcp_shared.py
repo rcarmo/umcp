@@ -42,6 +42,7 @@ class MCPRequestContext:
     session_id: str | None = None
     principal: str | None = None
     peer: str | None = None
+    path: str | None = None
     headers: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

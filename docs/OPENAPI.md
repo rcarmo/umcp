@@ -45,6 +45,76 @@ Relevant options:
 
 Other arguments, including `--http`, `--port`, `--sse`, `--tcp`, `--host` and `--endpoint`, pass through to `MCPServer.run()`.
 
+## Mount several adapters on one HTTP port
+
+Pass `--config` instead of `--spec` to run a Streamable HTTP adapter hub. Each adapter owns its tools, prompts, disclosure state and MCP session identity. The URL path selects it:
+
+```bash
+umcp-openapi --config adapters.yaml --http --port 8000
+```
+
+A client connects to `http://127.0.0.1:8000/proxmox/mcp` or
+`http://127.0.0.1:8000/portainer/mcp`; requests to unknown paths return the
+normal transport error. The hub requires `--http` and does not multiplex the
+legacy SSE, TCP or stdio transports.
+
+```yaml
+adapters:
+  proxmox:
+    path: /proxmox/mcp
+    server: examples.proxmox_server:ProxmoxMCPServer
+    mcp_token_env: MCP_PROXMOX_TOKEN
+    options:
+      host: ${PVE_HOST}
+      token_id: ${PVE_TOKEN_ID}
+      token_secret: ${PVE_TOKEN_SECRET}
+      read_only: true
+
+  portainer:
+    path: /portainer/mcp
+    server: examples.portainer_server:PortainerMCPServer
+    mcp_token_env: MCP_PORTAINER_TOKEN
+    options:
+      url: ${PORTAINER_URL}
+      api_key: ${PORTAINER_API_KEY}
+      spec: ${PORTAINER_SPEC}
+      read_only: true
+```
+
+`mcp_token` or `mcp_token_env` protects the mounted MCP endpoint. Clients send
+that value as `Authorization: Bearer <token>`. Omitting it allows anonymous
+access, so set it whenever the HTTP listener is reachable outside the host.
+
+A generic adapter uses `spec` directly and does not need a `server` class:
+
+```yaml
+adapters:
+  inventory:
+    path: /inventory/mcp
+    spec: https://inventory.example/openapi.yaml
+    base_url: https://inventory.example/api
+    access_token_env: INVENTORY_API_KEY
+    access_token_header: X-API-Key
+    access_token_prefix: ""
+    mcp_token_env: MCP_INVENTORY_TOKEN
+    read_only: true
+```
+
+`access_token` or `access_token_env` injects a token into upstream API requests.
+Set `access_token_header` when the API does not use `Authorization`, and set
+`access_token_prefix: ""` for keys such as Portainer's `X-API-Key` tokens.
+The default header and prefix are `Authorization` and `Bearer `. Direct
+values and exact `${ENV_NAME}` or `$ENV_NAME` references are supported in
+adapter options; missing environment variables stop configuration loading.
+Tokens are not included in errors or MCP responses.
+
+`enabled: false` disables an entry. Paths must be unique absolute URL paths;
+the trailing slash is removed. Other operation settings (`disclosure`,
+`read_only`, `tag` filters, TLS controls and response limits) can be placed at
+the adapter level. Put custom server constructor arguments inside `options`.
+See [`examples/adapters.yaml`](../examples/adapters.yaml) for a complete
+Proxmox/Portainer template.
+
 ## Subclass the generated server
 
 ```python

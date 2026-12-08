@@ -81,7 +81,7 @@ _TOOL_NAME_MAX = 64
 _JSON_TYPES = {"application/json", "text/json"}
 _FORM_TYPE = "application/x-www-form-urlencoded"
 _MULTIPART_TYPE = "multipart/form-data"
-_USER_AGENT = "umcp-openapi/0.3.0"
+_USER_AGENT = "umcp-openapi/0.3.1"
 # Schema extension for "indexed" parameter families: an object argument whose
 # keys are indexes, sent as ``<name><index>=<value>`` (``{"0": v}`` -> ``net0=v``).
 INDEXED_EXTENSION = "x-umcp-indexed"
@@ -2141,7 +2141,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Serve an API described by OpenAPI/Swagger (or a converted format) as an MCP server.",
         epilog="Transport options (--port, --http, --sse, --tcp, --host, --endpoint...) are passed to umcp.",
     )
-    parser.add_argument("--spec", required=True, help="Path or URL of the API description.")
+    parser.add_argument("--spec", help="Path or URL of a single API description.")
+    parser.add_argument("--config", help="YAML/JSON file mounting multiple adapters at URL paths.")
     parser.add_argument("--converter", metavar="MODULE:FUNCTION",
                         help="Convert a non-OpenAPI description, e.g. umcp_apidoc:apidoc_to_openapi.")
     parser.add_argument("--base-url", help="API base URL (overrides the servers entry).")
@@ -2168,6 +2169,25 @@ def main(argv_: list[str] | None = None) -> None:
     import sys
 
     args, transport_args = build_arg_parser().parse_known_args(argv_ if argv_ is not None else sys.argv[1:])
+    if bool(args.config) == bool(args.spec):
+        raise SystemExit("provide exactly one of --spec or --config")
+    if args.config:
+        streamable_transport = "--http" in transport_args
+        for index, arg in enumerate(transport_args[:-1]):
+            if arg == "--transport" and transport_args[index + 1] == "streamable-http":
+                streamable_transport = True
+                break
+        if not streamable_transport:
+            raise SystemExit("--config requires --http or --transport streamable-http so adapters can be mounted by path")
+        from umcp_openapi_hub import AsyncOpenAPIAdapterHub, OpenAPIAdapterHub
+
+        hub_cls = AsyncOpenAPIAdapterHub if args.use_async else OpenAPIAdapterHub
+        try:
+            server = hub_cls(args.config)
+        except ValueError as exc:
+            raise SystemExit(f"invalid adapter config: {exc}") from exc
+        server.run(transport_args)
+        return
     headers = _env_pairs(args.header_env, "--header-env")
     if args.bearer_env:
         if args.bearer_env not in environ:

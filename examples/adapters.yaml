@@ -1,0 +1,23 @@
+# One Streamable HTTP listener, selected by URL path.
+# Run with:
+#   umcp-openapi --config examples/adapters.yaml --http --port 8000
+
+adapters:
+  proxmox:
+    path: /proxmox/mcp
+    server: examples.proxmox_server:ProxmoxMCPServer
+    mcp_token_env: MCP_PROXMOX_TOKEN
+    options:
+      host: ${PVE_HOST}
+      token_id: ${PVE_TOKEN_ID}
+      token_secret: ${PVE_TOKEN_SECRET}
+      read_only: true
+
+  portainer:
+    path: /portainer/mcp
+    server: examples.portainer_server:PortainerMCPServer
+    mcp_token_env: MCP_PORTAINER_TOKEN
+    options:
+      url: ${PORTAINER_URL}
+      api_key: ${PORTAINER_API_KEY}
+      read_only: true

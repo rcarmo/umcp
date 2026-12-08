@@ -123,7 +123,7 @@ umcp-openapi \
 
 The schema supplies tools, argument validation, HTTP request encoding, search terms and prompts. Subclasses can add API authentication, scalar conversion or response unwrapping without writing an operation list. `umcp_openapi.py` remains API-agnostic; `umcp_apidoc.py` is a separate converter for the schema-tree format used by Proxmox API viewers.
 
-Runnable prototypes are in [`examples/proxmox_server.py`](examples/proxmox_server.py) and [`examples/portainer_server.py`](examples/portainer_server.py). See [`docs/OPENAPI.md`](docs/OPENAPI.md) for subclassing, converters, disclosure behaviour, prompt generation and request controls.
+Runnable prototypes are in [`examples/proxmox_server.py`](examples/proxmox_server.py) and [`examples/portainer_server.py`](examples/portainer_server.py). Use `--config examples/adapters.yaml --http --port 8000` to mount several adapters on one HTTP listener, for example at `/proxmox/mcp` and `/portainer/mcp`; the YAML can hold inbound MCP Bearer tokens and upstream access-token header injection. See [`docs/OPENAPI.md`](docs/OPENAPI.md) for subclassing, converters, path mounting, token configuration, disclosure behaviour, prompt generation and request controls.
 
 ---
 

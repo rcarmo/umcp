@@ -228,7 +228,7 @@ class MCPServer:
             "protocolVersion": SUPPORTED_PROTOCOL_VERSIONS[0],
             "serverInfo": {
                 "name": self.__class__.__name__,
-                "version": "0.3.0"
+                "version": "0.3.1"
             },
             "capabilities": capabilities,
             "instructions": self.get_instructions()
@@ -1816,8 +1816,16 @@ class MCPServer:
             return request_hook(self, principal, rpc_method=method, tool_name=(params.get("name") if isinstance(params, Mapping) else None))
         return True
 
-    def _with_request_context(self, *, transport: str | None, request_id: str | int | None, principal: str | None, peer: str | None, headers: dict[str, str], version: str | None, session_id: str | None = None, progress_token: str | int | None = None):
-        return set_request_context(MCPRequestContext(transport=transport, request_id=request_id, progress_token=progress_token, protocol_version=version, session_id=session_id, principal=principal, peer=peer, headers=headers))
+    def is_streamable_http_endpoint(self, path: str, endpoint: str) -> bool:
+        """Return whether *path* is an MCP Streamable HTTP endpoint."""
+        return path == endpoint
+
+    def streamable_http_endpoint_paths(self, endpoint: str) -> tuple[str, ...]:
+        """Return the paths advertised when the Streamable HTTP listener starts."""
+        return (endpoint,)
+
+    def _with_request_context(self, *, transport: str | None, request_id: str | int | None, principal: str | None, peer: str | None, headers: dict[str, str], version: str | None, session_id: str | None = None, progress_token: str | int | None = None, path: str | None = None):
+        return set_request_context(MCPRequestContext(transport=transport, request_id=request_id, progress_token=progress_token, protocol_version=version, session_id=session_id, principal=principal, peer=peer, path=path, headers=headers))
 
     @staticmethod
     def _validate_progress_token(value: Any) -> str | int | None:
@@ -1971,6 +1979,7 @@ class MCPServer:
                 session_id=context.session_id,
                 principal=context.principal,
                 peer=context.peer,
+                path=context.path,
                 headers=context.headers,
             )
         cancellation_state = self._register_request_cancellation(request_id, progress_token) if request_id is not None else None
@@ -2355,7 +2364,7 @@ class MCPServer:
                 if self._reject_disallowed_origin(origin):
                     return
                 request_path = self._request_path()
-                if request_path != endpoint:
+                if not server_self.is_streamable_http_endpoint(request_path, endpoint):
                     body = self._read_bounded_body(origin=origin)
                     if body is self._HOOK_FAILURE:
                         return
@@ -2385,7 +2394,7 @@ class MCPServer:
                 if self._reject_disallowed_origin(origin):
                     return
                 request_path = self._request_path()
-                if request_path != endpoint:
+                if not server_self.is_streamable_http_endpoint(request_path, endpoint):
                     body = self._read_bounded_body(origin=origin)
                     if body is self._HOOK_FAILURE:
                         return
@@ -2474,7 +2483,7 @@ class MCPServer:
                 body = self._read_bounded_body(origin=origin)
                 if body is self._HOOK_FAILURE:
                     return
-                if request_path != endpoint:
+                if not server_self.is_streamable_http_endpoint(request_path, endpoint):
                     response = self._call_http_route(method="DELETE", path=request_path, body=body, origin=origin)
                     if response is self._HOOK_FAILURE:
                         return
@@ -2517,7 +2526,7 @@ class MCPServer:
                 body = self._read_bounded_body(origin=origin)
                 if body is self._HOOK_FAILURE:
                     return
-                if request_path != endpoint:
+                if not server_self.is_streamable_http_endpoint(request_path, endpoint):
                     response = self._call_http_route(method="POST", path=request_path, body=body, origin=origin)
                     if response is self._HOOK_FAILURE:
                         return
@@ -2598,6 +2607,7 @@ class MCPServer:
                     session_id=session_id,
                     principal=principal.name,
                     peer=self.client_address[0] if self.client_address else None,
+                    path=request_path,
                     headers=self._headers_lower(),
                 )
                 response = server_self.process_request(dumps(req), context=context)
@@ -2622,7 +2632,11 @@ class MCPServer:
         httpd = ThreadingHTTPServer((host, port), _Handler)
         httpd.daemon_threads = True
         actual_host, actual_port = httpd.server_address[:2]
-        print(f"MCP Streamable HTTP Server listening on http://{actual_host}:{actual_port}{endpoint}", flush=True)
+        paths = ", ".join(
+            f"http://{actual_host}:{actual_port}{path}"
+            for path in self.streamable_http_endpoint_paths(endpoint)
+        )
+        print(f"MCP Streamable HTTP Server listening on {paths}", flush=True)
         self._streamable_http_active = True
         try:
             httpd.serve_forever()

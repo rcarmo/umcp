@@ -244,7 +244,7 @@ class AsyncMCPServer:
             "protocolVersion": SUPPORTED_PROTOCOL_VERSIONS[0],
             "serverInfo": {
                 "name": self.__class__.__name__,
-                "version": "0.3.0"
+                "version": "0.3.1"
             },
             "capabilities": capabilities,
             "instructions": self.get_instructions()
@@ -1890,8 +1890,16 @@ class AsyncMCPServer:
         )
         return await result if isawaitable(result) else result
 
-    def _with_request_context(self, *, transport: str | None, request_id: str | int | None, principal: str | None, peer: str | None, headers: dict[str, str], version: str | None, session_id: str | None = None, progress_token: str | int | None = None):
-        return set_request_context(MCPRequestContext(transport=transport, request_id=request_id, progress_token=progress_token, protocol_version=version, session_id=session_id, principal=principal, peer=peer, headers=headers))
+    def is_streamable_http_endpoint(self, path: str, endpoint: str) -> bool:
+        """Return whether *path* is an MCP Streamable HTTP endpoint."""
+        return path == endpoint
+
+    def streamable_http_endpoint_paths(self, endpoint: str) -> tuple[str, ...]:
+        """Return the paths advertised when the Streamable HTTP listener starts."""
+        return (endpoint,)
+
+    def _with_request_context(self, *, transport: str | None, request_id: str | int | None, principal: str | None, peer: str | None, headers: dict[str, str], version: str | None, session_id: str | None = None, progress_token: str | int | None = None, path: str | None = None):
+        return set_request_context(MCPRequestContext(transport=transport, request_id=request_id, progress_token=progress_token, protocol_version=version, session_id=session_id, principal=principal, peer=peer, path=path, headers=headers))
 
     @staticmethod
     def _validate_progress_token(value: Any) -> str | int | None:
@@ -2053,6 +2061,7 @@ class AsyncMCPServer:
                 session_id=context.session_id,
                 principal=context.principal,
                 peer=context.peer,
+                path=context.path,
                 headers=context.headers,
             )
         cancellation_state = None
@@ -2441,7 +2450,11 @@ class AsyncMCPServer:
         server = await start_server(lambda r, w: self._handle_streamable_http_client(r, w, endpoint, allowed_origins, max_request_bytes, host), host, port)
         addrs = [s.getsockname() for s in server.sockets]
         for addr in addrs:
-            print(f"MCP Streamable HTTP Server listening on http://{addr[0]}:{addr[1]}{endpoint}", flush=True)
+            paths = ", ".join(
+                f"http://{addr[0]}:{addr[1]}{path}"
+                for path in self.streamable_http_endpoint_paths(endpoint)
+            )
+            print(f"MCP Streamable HTTP Server listening on {paths}", flush=True)
         self._streamable_http_active = True
         try:
             async with server:
@@ -2630,7 +2643,7 @@ class AsyncMCPServer:
                 return False
 
             path = request_target_path(target)
-            if path != endpoint:
+            if not self.is_streamable_http_endpoint(path, endpoint):
                 try:
                     response = await self.handle_http_request_async(
                         method=method,
@@ -2883,6 +2896,7 @@ class AsyncMCPServer:
                 session_id=session_id,
                 principal=principal.name,
                 peer=peer[0] if peer else None,
+                path=path,
                 headers=headers,
             )
             response = await self.process_request_async(dumps(request_obj), context=context)

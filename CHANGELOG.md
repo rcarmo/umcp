@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 - 2026-12-08
+
+* Add a YAML/JSON adapter hub for mounting independent OpenAPI servers on paths such as `/proxmox/mcp` and `/portainer/mcp`.
+* Add per-adapter upstream access-token injection and inbound MCP Bearer-token authentication.
+* Pass the Streamable HTTP request path through sync and async request contexts, preserving adapter isolation for state and sessions.
+* Add `--config` to `umcp-openapi`, plus an example Proxmox/Portainer adapter configuration.
+
 ## 0.3.0 - 2026-12-08
 
 This release adds API schema-to-MCP generation for HTTP services.

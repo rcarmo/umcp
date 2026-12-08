@@ -69,7 +69,7 @@ coverage-html: coverage
 
 lint:
 	@if command -v ruff >/dev/null; then \
-		ruff check umcp.py aioumcp.py umcp_shared.py umcp_openapi.py umcp_apidoc.py examples/proxmox_server.py examples/portainer_server.py tests/test_openapi.py tests/test_openapi_async.py; \
+		ruff check umcp.py aioumcp.py umcp_shared.py umcp_openapi.py umcp_apidoc.py umcp_openapi_hub.py examples/proxmox_server.py examples/portainer_server.py tests/test_openapi.py tests/test_openapi_async.py tests/test_openapi_hub.py; \
 	else \
 		echo "ruff not installed; skipping"; \
 	fi
