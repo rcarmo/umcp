@@ -81,7 +81,7 @@ _TOOL_NAME_MAX = 64
 _JSON_TYPES = {"application/json", "text/json"}
 _FORM_TYPE = "application/x-www-form-urlencoded"
 _MULTIPART_TYPE = "multipart/form-data"
-_USER_AGENT = "umcp-openapi/0.1"
+_USER_AGENT = "umcp-openapi/0.3.0"
 # Schema extension for "indexed" parameter families: an object argument whose
 # keys are indexes, sent as ``<name><index>=<value>`` (``{"0": v}`` -> ``net0=v``).
 INDEXED_EXTENSION = "x-umcp-indexed"

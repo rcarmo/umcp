@@ -111,7 +111,7 @@ echo '{"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "add", "argu
 
 ## 🔌 Generate an MCP server from OpenAPI
 
-`OpenAPIMCPServer` and `AsyncOpenAPIMCPServer` turn an OpenAPI 3 or Swagger 2 description into an MCP server at start-up. Progressive disclosure is the default, so clients first see five search and description tools rather than every operation in a large API.
+Version 0.3.0 adds `OpenAPIMCPServer` and `AsyncOpenAPIMCPServer`, which turn an OpenAPI 3 or Swagger 2 description into an MCP server at start-up. Progressive disclosure is the default, so clients first see five search and description tools rather than every operation in a large API.
 
 ```bash
 umcp-openapi \
@@ -841,6 +841,7 @@ if __name__ == "__main__":
 
 ## 📚 Further reading
 
+* [`CHANGELOG.md`](CHANGELOG.md) -- release changes, starting with 0.3.0.
 * [`docs/OPENAPI.md`](docs/OPENAPI.md) -- generating MCP tools and prompts from API descriptions.
 * [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) -- design notes:
   transports, sync vs. async rationale, schema generation, annotation

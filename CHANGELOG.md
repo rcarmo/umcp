@@ -1,0 +1,24 @@
+# Changelog
+
+## 0.3.0 - 2026-12-08
+
+This release adds API schema-to-MCP generation for HTTP services.
+
+* Add `OpenAPIMCPServer` and `AsyncOpenAPIMCPServer` for OpenAPI 3.x and Swagger 2.0 documents.
+* Resolve local and external `$ref` values, including multi-file YAML specifications.
+* Use progressive tool disclosure by default, with bounded LRU exposure and explicit full-disclosure mode.
+* Generate API overview, tag and operation prompts from the loaded specification.
+* Build operation search vocabulary and ranking from schema names, summaries, tags, paths and descriptions.
+* Add strict argument-name mapping, JSON Schema validation, indexed parameter expansion, request-size limits and redirect hardening.
+* Add the `umcp_apidoc` converter for Proxmox-style `apidoc.js` trees.
+* Add runnable Proxmox VE and Portainer examples.
+* Add the `umcp-openapi` console command and optional `yaml` dependency.
+* Ship release documentation, examples and tests in the source distribution.
+* Route project caches and test scratch through a validated project-owned temporary root.
+
+The standard `umcp` runtime stays dependency-free. YAML support requires `pip install 'umcp[yaml]'`.
+
+## 0.2.2
+
+* Keep Streamable HTTP sessions bound to the authenticated principal and negotiated protocol version.
+* Harden persistent HTTP fixture handling and related subprocess tests.

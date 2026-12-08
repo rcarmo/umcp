@@ -1,0 +1,10 @@
+include AGENTS.md
+include CHANGELOG.md
+include LICENSE
+include Makefile
+include readme.md
+
+recursive-include docs *.md
+recursive-include examples *.py
+recursive-include scripts *.py
+recursive-include tests *.py *.json

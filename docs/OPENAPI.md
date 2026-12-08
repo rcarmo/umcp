@@ -1,6 +1,6 @@
 # OpenAPI as an MCP service
 
-`umcp_openapi.py` generates an MCP server from an OpenAPI 3 or Swagger 2 document. Tools, prompts and search terms come from the document loaded at start-up. The standard library is enough for JSON specifications; install `umcp[yaml]` to load YAML.
+`umcp_openapi.py` was introduced in umcp 0.3.0. It generates an MCP server from an OpenAPI 3 or Swagger 2 document. Tools, prompts and search terms come from the document loaded at start-up. The standard library is enough for JSON specifications; install `umcp[yaml]` to load YAML.
 
 The default is progressive tool disclosure. `tools/list` starts with five discovery tools instead of publishing hundreds of HTTP operations:
 

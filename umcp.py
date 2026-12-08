@@ -228,7 +228,7 @@ class MCPServer:
             "protocolVersion": SUPPORTED_PROTOCOL_VERSIONS[0],
             "serverInfo": {
                 "name": self.__class__.__name__,
-                "version": "0.2.2"
+                "version": "0.3.0"
             },
             "capabilities": capabilities,
             "instructions": self.get_instructions()
