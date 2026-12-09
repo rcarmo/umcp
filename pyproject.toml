@@ -20,13 +20,14 @@ classifiers = [
 ]
 
 [tool.setuptools]
-py-modules = ["umcp", "aioumcp", "umcp_shared", "umcp_openapi", "umcp_apidoc", "umcp_openapi_hub"]
+py-modules = ["umcp", "aioumcp", "umcp_shared", "umcp_openapi", "umcp_apidoc", "umcp_openapi_hub", "umcp_auth"]
 
 [project.optional-dependencies]
 yaml = ["PyYAML>=6"]
 
 [project.scripts]
 umcp-openapi = "umcp_openapi:main"
+umcp-auth = "umcp_auth:main"
 
 [project.urls]
 Homepage = "https://github.com/rcarmo/umcp"
@@ -45,7 +46,7 @@ filterwarnings = [
 
 [tool.coverage.run]
 branch = true
-source = ["umcp", "aioumcp", "umcp_shared", "umcp_openapi", "umcp_apidoc", "umcp_openapi_hub"]
+source = ["umcp", "aioumcp", "umcp_shared", "umcp_openapi", "umcp_apidoc", "umcp_openapi_hub", "umcp_auth"]
 omit = ["tests/*", "examples/*"]
 
 [tool.coverage.report]

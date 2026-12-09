@@ -26,6 +26,7 @@ with a handful of runnable examples in [`examples/`](examples/).
 * [Quick start](#-quick-start)
 * [Generate an MCP server from OpenAPI](#-generate-an-mcp-server-from-openapi)
 * [Transports](#-transports)
+* [API-key authentication](#-api-key-authentication)
 * [Architecture](#%EF%B8%8F-architecture)
 * [Getting started tutorial](#-getting-started-tutorial)
 * [Examples](#-examples)
@@ -174,6 +175,32 @@ HTTP/1.0 may omit it. Duplicate `Host`, `Authorization`, `Origin`, `Accept`,
 allowed `Origin` on the configured endpoint and exposes the session header.
 See the detailed [Streamable HTTP contract](docs/STREAMABLE_HTTP.md) for
 status codes, lifetime limits, SSE semantics, and CORS behaviour.
+
+---
+
+## 🔑 API-key authentication
+
+For servers on a LAN, add `APIKeyAuthMixin` to check keys from a YAML or JSON
+file. Clients send the standard MCP `Authorization: Bearer <key>` header; no
+OAuth flow is involved.
+
+```python
+from umcp import MCPServer
+from umcp_auth import APIKeyAuthMixin
+
+class HomeServer(APIKeyAuthMixin, MCPServer):
+    ...
+```
+
+```bash
+umcp-auth generate laptop          # prints a key and its sha256 entry
+python home_server.py --http --host 0.0.0.0 --port 8000 --auth-keys keys.yaml
+```
+
+Keys are stored as SHA-256 hashes, read from environment variables, or, for
+tests, written in plaintext. Each key can have roles, a tool allow-list and an
+expiry date. The file reloads when it changes, and a broken file rejects every
+key. See [`docs/AUTH.md`](docs/AUTH.md).
 
 ---
 
@@ -675,6 +702,7 @@ umcp/
 ├── tests/                 -- pytest suite
 ├── docs/
 │   ├── ARCHITECTURE.md    -- design, transports, schema generation
+│   ├── AUTH.md            -- API-key authentication mixin
 │   ├── CHAINING.md        -- chaining patterns for MCP server authors
 │   ├── PROMPTS.md         -- prompt template reference
 │   └── STREAMABLE_HTTP.md -- connection, session, SSE, and CORS contract
@@ -726,10 +754,11 @@ Then `/mcp my-weather-server get weather for New York` from Copilot Chat.
 * No streaming tool response bodies or partial tool results. Server-originated
   progress, logging, and list-change notifications can still use an attached
   event stream.
-* No built-in authentication backend or policy engine. Streamable HTTP and
-  legacy SSE expose `authenticate_request()` and `authorize_request()` hooks,
-  and reverse proxies can supply trusted identity, but the application owns
-  credentials, roles, and policy.
+* Built-in authentication is limited to static API keys
+  ([`docs/AUTH.md`](docs/AUTH.md)); there is no OAuth authorization server.
+  Streamable HTTP and legacy SSE expose `authenticate_request()` and
+  `authorize_request()` hooks for other schemes, and reverse proxies can
+  supply trusted identity.
 * Synchronous stdio and file input process one request at a time. The
   synchronous TCP and HTTP servers are threaded; use `AsyncMCPServer` when
   overlapping network I/O is the dominant workload.
@@ -750,7 +779,8 @@ strings over remote transports.
 If you need network access, prefer **streamable HTTP** over legacy SSE/TCP:
 
 * bind to loopback unless you have a real reason not to;
-* implement `authenticate_request()` and `authorize_request()` for remote use;
+* use `APIKeyAuthMixin` or implement `authenticate_request()` and
+  `authorize_request()` for remote use;
   hook exceptions are logged server-side and returned as generic `500`s;
 * require a supported `MCP-Protocol-Version` on non-`initialize` requests;
 * set `--allowed-origin` explicitly for browser clients, or rely on loopback-only

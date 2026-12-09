@@ -1,0 +1,24 @@
+# API keys for servers using umcp_auth.APIKeyAuthMixin.
+# Create entries with: umcp-auth generate <name>
+# Run with:            python examples/keyed_calculator_server.py --http --port 8000 --auth-keys examples/auth_keys.yaml
+keys:
+  # Full access. Replace the hash with one from `umcp-auth generate`.
+  laptop:
+    hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    roles: [admin]
+
+  # Read-only dashboard: may only call matching tools.
+  dashboard:
+    hash: sha256:1111111111111111111111111111111111111111111111111111111111111111
+    tools: ["add", "multiply"]
+    expires: 2027-01-01
+
+  # Key supplied by the environment, e.g. from a secrets manager.
+  ci:
+    key_env: UMCP_CI_KEY
+    enabled: false
+
+  # Plaintext is for local testing only; the server logs a warning.
+  #   curl -H 'Authorization: Bearer local-test-key' ...
+  local-test:
+    key: local-test-key
