@@ -220,13 +220,17 @@ class APIKeyStore:
         self._stamp: tuple[int, int] | None = None
         self._failed = False
         if isinstance(source, Mapping):
-            self._entries = parse_key_config(source)
+            self._set_entries(parse_key_config(source))
         else:
             self._path = Path(source).expanduser().resolve()
             self._stamp = self._file_stamp()
-            self._entries = parse_key_config(_read_document(self._path))
+            self._set_entries(parse_key_config(_read_document(self._path)))
         if not self._entries:
             logger.warning("API key store has no enabled keys; all requests will be rejected")
+
+    def _set_entries(self, entries: dict[str, APIKeyEntry]) -> None:
+        self._entries = entries
+        self._by_name = {entry.name: entry for entry in entries.values()}
 
     def _file_stamp(self) -> tuple[int, int] | None:
         assert self._path is not None
@@ -246,9 +250,9 @@ class APIKeyStore:
         try:
             if stamp is None:
                 raise APIKeyConfigError(f"{self._path} is missing")
-            self._entries = parse_key_config(_read_document(self._path))
+            self._set_entries(parse_key_config(_read_document(self._path)))
         except Exception as exc:  # noqa: BLE001 - any failure must fail closed
-            self._entries = {}
+            self._set_entries({})
             self._failed = True
             logger.error("Reloading API keys from %s failed; rejecting all keys: %s", self._path, exc)
             return
@@ -269,7 +273,7 @@ class APIKeyStore:
 
     def entry_for(self, name: str) -> APIKeyEntry | None:
         with self._lock:
-            return next((entry for entry in self._entries.values() if entry.name == name), None)
+            return self._by_name.get(name)
 
 
 def bearer_token(headers: Mapping[str, str]) -> str | None:
@@ -319,7 +323,7 @@ class APIKeyAuthMixin:
         """Replace the key store. Raises :class:`APIKeyConfigError` on invalid input."""
         self._api_keys = APIKeyStore(source)
 
-    def authenticate_request(self, *, method: str, path: str, headers: Mapping[str, str], peer: str | None) -> MCPPrincipal | None:
+    def authenticate_request(self, *, method: str, path: str, headers: Mapping[str, str], peer: str | None = None) -> MCPPrincipal | None:
         store = self._api_keys
         token = bearer_token(headers)
         if store is None or token is None:

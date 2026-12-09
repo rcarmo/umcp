@@ -81,7 +81,7 @@ _TOOL_NAME_MAX = 64
 _JSON_TYPES = {"application/json", "text/json"}
 _FORM_TYPE = "application/x-www-form-urlencoded"
 _MULTIPART_TYPE = "multipart/form-data"
-_USER_AGENT = "umcp-openapi/0.3.1"
+_USER_AGENT = "umcp-openapi/0.3.2"
 # Schema extension for "indexed" parameter families: an object argument whose
 # keys are indexes, sent as ``<name><index>=<value>`` (``{"0": v}`` -> ``net0=v``).
 INDEXED_EXTENSION = "x-umcp-indexed"
@@ -2161,6 +2161,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ca-file", help="CA bundle for TLS verification.")
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--name", help="Server name reported to clients.")
+    parser.add_argument("--auth-keys", metavar="FILE",
+                        help="Require MCP clients to send an API key from this YAML/JSON key file (see docs/AUTH.md).")
     parser.add_argument("--async", dest="use_async", action="store_true", help="Use the asyncio server.")
     return parser
 
@@ -2183,7 +2185,7 @@ def main(argv_: list[str] | None = None) -> None:
 
         hub_cls = AsyncOpenAPIAdapterHub if args.use_async else OpenAPIAdapterHub
         try:
-            server = hub_cls(args.config)
+            server = hub_cls(args.config, auth_keys=args.auth_keys)
         except ValueError as exc:
             raise SystemExit(f"invalid adapter config: {exc}") from exc
         server.run(transport_args)
@@ -2194,8 +2196,15 @@ def main(argv_: list[str] | None = None) -> None:
             raise SystemExit(f"--bearer-env: environment variable {args.bearer_env} is not set")
         headers["Authorization"] = f"Bearer {environ[args.bearer_env]}"
     server_cls = AsyncOpenAPIMCPServer if args.use_async else OpenAPIMCPServer
+    extra: dict[str, Any] = {}
+    if args.auth_keys:
+        from umcp_auth import APIKeyAuthMixin
+
+        server_cls = type(f"Keyed{server_cls.__name__}", (APIKeyAuthMixin, server_cls), {})
+        extra["auth_keys"] = args.auth_keys
     server = server_cls(
         args.spec,
+        **extra,
         converter=load_converter(args.converter) if args.converter else None,
         base_url=args.base_url,
         headers=headers,

@@ -1,12 +1,16 @@
 # One Streamable HTTP listener, selected by URL path.
 # Run with:
 #   umcp-openapi --config examples/adapters.yaml --http --port 8000
+#
+# Clients authenticate with API keys from auth_keys.yaml (path relative to
+# this file) using `Authorization: Bearer <key>`. See docs/AUTH.md.
+auth_keys: auth_keys.yaml
 
 adapters:
   proxmox:
     path: /proxmox/mcp
     server: examples.proxmox_server:ProxmoxMCPServer
-    mcp_token_env: MCP_PROXMOX_TOKEN
+    keys: [laptop]          # only these key names may use this adapter
     options:
       host: ${PVE_HOST}
       token_id: ${PVE_TOKEN_ID}
@@ -16,7 +20,7 @@ adapters:
   portainer:
     path: /portainer/mcp
     server: examples.portainer_server:PortainerMCPServer
-    mcp_token_env: MCP_PORTAINER_TOKEN
+    # No `keys` list: any enabled key in auth_keys.yaml is accepted.
     options:
       url: ${PORTAINER_URL}
       api_key: ${PORTAINER_API_KEY}

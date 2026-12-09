@@ -85,6 +85,36 @@ adapters:
 that value as `Authorization: Bearer <token>`. Omitting it allows anonymous
 access, so set it whenever the HTTP listener is reachable outside the host.
 
+### API keys
+
+For more than one client, use an API-key file instead of per-adapter tokens.
+The format and the `umcp-auth` helper are described in [AUTH.md](AUTH.md).
+
+```yaml
+auth_keys: keys.yaml          # relative to this config file
+
+adapters:
+  proxmox:
+    path: /proxmox/mcp
+    keys: [laptop]            # optional: only these key names
+    ...
+  portainer:
+    path: /portainer/mcp      # any enabled key
+    ...
+```
+
+`umcp-openapi --auth-keys keys.yaml` overrides the `auth_keys` entry and also
+works with `--spec`. With a key file loaded:
+
+* An adapter without `keys` accepts any enabled key. It no longer accepts
+  anonymous clients.
+* An adapter with `keys` accepts only those names. `keys` needs a key file.
+* An adapter's `mcp_token` still works alongside keys. It bypasses the
+  `keys` list, so remove it from adapters you want to restrict.
+* Each key's `tools` allow-list and expiry apply on every mount.
+* The principal is `<key>@<adapter>`, so a session opened on one mount cannot
+  be used on another.
+
 A generic adapter uses `spec` directly and does not need a `server` class:
 
 ```yaml

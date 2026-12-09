@@ -19,6 +19,17 @@ HTTP port::
 Use environment references (``${NAME}`` or ``NAME`` in an explicit ``*_env``
 field) for secrets. Direct token values are accepted for controlled config
 files, but are never included in errors, logs or MCP responses.
+
+Clients can also authenticate with API keys from a :mod:`umcp_auth` key file.
+Set ``auth_keys`` at the top level (a path relative to the config file, or an
+inline ``keys`` mapping) and optionally restrict an adapter to named keys::
+
+    auth_keys: keys.yaml
+    adapters:
+      proxmox:
+        path: /proxmox/mcp
+        keys: [laptop, grafana]
+        ...
 """
 
 from __future__ import annotations
@@ -34,6 +45,7 @@ from typing import Any
 
 from aioumcp import AsyncMCPServer
 from umcp import MCPServer
+from umcp_auth import APIKeyConfigError, APIKeyStore, bearer_token
 from umcp_openapi import AsyncOpenAPIMCPServer, OpenAPIMCPServer, load_converter
 from umcp_shared import MCPPrincipal, MCPRequestContext, get_request_context, request_target_path
 
@@ -55,7 +67,7 @@ _ALLOWED_ADAPTER_KEYS = {
     "generate_prompts", "timeout", "verify_tls", "ca_file", "spec_headers",
     "max_response_bytes", "max_result_chars", "server_name", "access_token",
     "access_token_env", "access_token_header", "access_token_prefix", "mcp_token",
-    "mcp_token_env", "enabled", "disabled",
+    "mcp_token_env", "keys", "enabled", "disabled",
 }
 
 
@@ -69,6 +81,7 @@ class AdapterMount:
     path: str
     server: MCPServer | AsyncMCPServer
     mcp_token: str | None = None
+    keys: tuple[str, ...] | None = None
 
 
 def _mapping(value: Any, label: str) -> dict[str, Any]:
@@ -122,10 +135,12 @@ def load_adapter_config(
     The YAML parser is optional, matching :mod:`umcp_openapi`. JSON always
     uses the standard library.
     """
+    base_dir = Path.cwd()
     if isinstance(source, Mapping):
         document: Any = dict(source)
     else:
         path = Path(source).expanduser().resolve()
+        base_dir = path.parent
         text = path.read_text(encoding="utf-8")
         if text.lstrip().startswith("{"):
             import json
@@ -140,14 +155,21 @@ def load_adapter_config(
                 ) from exc
             document = yaml.safe_load(text)
     root = _mapping(document, "adapter config")
-    allowed_root = {"adapters"}
+    allowed_root = {"adapters", "auth_keys"}
     unknown = sorted(set(root) - allowed_root)
     if unknown:
         raise AdapterConfigError("Unrecognized config field(s): " + ", ".join(unknown))
     adapters = root.get("adapters")
     if not isinstance(adapters, Mapping) or not adapters:
         raise AdapterConfigError("'adapters' must be a non-empty mapping")
-    result: dict[str, Any] = {"adapters": {}}
+    result: dict[str, Any] = {"adapters": {}, "auth_keys": None}
+    auth_keys = root.get("auth_keys")
+    if auth_keys is not None:
+        if isinstance(auth_keys, Mapping):
+            result["auth_keys"] = dict(auth_keys)
+        else:
+            key_path = Path(_resolve_secret(auth_keys, "auth_keys")).expanduser()
+            result["auth_keys"] = key_path if key_path.is_absolute() else (base_dir / key_path)
     paths: dict[str, str] = {}
     for raw_name, raw_adapter in adapters.items():
         name = _string(raw_name, "adapter name")
@@ -168,6 +190,13 @@ def load_adapter_config(
             raise AdapterConfigError(f"adapter {name}: use only one of access_token and access_token_env")
         if "mcp_token" in adapter and "mcp_token_env" in adapter:
             raise AdapterConfigError(f"adapter {name}: use only one of mcp_token and mcp_token_env")
+        if "keys" in adapter:
+            keys = adapter["keys"]
+            if isinstance(keys, str):
+                keys = [keys]
+            if not isinstance(keys, list) or not all(isinstance(item, str) and item for item in keys):
+                raise AdapterConfigError(f"adapter {name}.keys must be a list of key names")
+            adapter = dict(adapter, keys=tuple(keys))
         result["adapters"][name] = dict(adapter, name=name, path=path)
     if not result["adapters"]:
         raise AdapterConfigError("config has no enabled adapters")
@@ -259,7 +288,7 @@ def _build_mount(adapter: Mapping[str, Any], *, use_async: bool) -> AdapterMount
         server_type = AsyncOpenAPIMCPServer if use_async else OpenAPIMCPServer
         server = server_type(spec, **options)
     token = _token_from_adapter(adapter, "mcp_token", name)
-    return AdapterMount(name=name, path=adapter["path"], server=server, mcp_token=token)
+    return AdapterMount(name=name, path=adapter["path"], server=server, mcp_token=token, keys=adapter.get("keys"))
 
 
 class _AdapterHubMixin:
@@ -268,9 +297,19 @@ class _AdapterHubMixin:
         config: str | Path | Mapping[str, Any],
         *,
         use_async: bool,
+        auth_keys: str | os.PathLike[str] | Mapping[str, Any] | None = None,
     ) -> None:
         config = load_adapter_config(config)
+        key_source = auth_keys if auth_keys is not None else config["auth_keys"]
+        try:
+            self._api_keys = APIKeyStore(key_source) if key_source is not None else None
+        except (OSError, APIKeyConfigError) as exc:
+            raise AdapterConfigError(f"auth_keys: {exc}") from exc
         mounts = [_build_mount(adapter, use_async=use_async) for adapter in config["adapters"].values()]
+        if self._api_keys is None:
+            restricted = [mount.name for mount in mounts if mount.keys is not None]
+            if restricted:
+                raise AdapterConfigError(f"adapter {restricted[0]}.keys needs a top-level auth_keys file")
         self._adapter_mounts = {mount.path: mount for mount in mounts}
         self._adapter_mount_order = tuple(mount.path for mount in mounts)
         self.server_name = "openapi-adapter-hub"
@@ -309,15 +348,33 @@ class _AdapterHubMixin:
         mount = self._mount_for_path(path)
         if mount is None:
             return None
-        supplied = next((value for key, value in headers.items() if key.lower() == "authorization"), "")
-        if mount.mcp_token is not None:
-            expected = "Bearer " + mount.mcp_token
-            if not hmac.compare_digest(str(supplied), expected):
-                return None
-        return MCPPrincipal(
+        lowered = {key.lower(): value for key, value in headers.items()}
+        supplied = lowered.get("authorization", "")
+        adapter_principal = MCPPrincipal(
             name=f"adapter:{mount.name}",
             metadata={"adapter": mount.name, "path": mount.path},
         )
+        if mount.mcp_token is not None and hmac.compare_digest(
+            str(supplied).encode(), ("Bearer " + mount.mcp_token).encode()
+        ):
+            return adapter_principal
+        if self._api_keys is not None:
+            token = bearer_token(lowered)
+            entry = self._api_keys.lookup(token) if token else None
+            if entry is None or (mount.keys is not None and entry.name not in mount.keys):
+                if token:
+                    self.logger.warning("Rejected API key for %s from %s", mount.path, peer or "unknown peer")
+                return None
+            # Sessions are bound to the principal name, so include the adapter
+            # to keep one key's sessions separate between mounts.
+            return MCPPrincipal(
+                name=f"{entry.name}@{mount.name}",
+                roles=entry.roles,
+                metadata={"adapter": mount.name, "path": mount.path, "auth": "api-key", "key": entry.name},
+            )
+        if mount.mcp_token is not None:
+            return None
+        return adapter_principal
 
     def authorize_request(
         self,
@@ -331,6 +388,11 @@ class _AdapterHubMixin:
         mount = next((item for item in self._adapter_mounts.values() if item.name == adapter_name), None)
         if mount is None:
             return False
+        key_name = principal.metadata.get("key")
+        if key_name is not None:
+            entry = self._api_keys.entry_for(key_name) if self._api_keys is not None else None
+            if entry is None or (rpc_method == "tools/call" and not entry.allows_tool(tool_name)):
+                return False
         return mount.server.authorize(principal, rpc_method, {"name": tool_name} if tool_name else {})
 
     def _install_notification_router(self) -> None:
@@ -382,9 +444,14 @@ class _AdapterHubMixin:
 class OpenAPIAdapterHub(_AdapterHubMixin, MCPServer):
     """Synchronous OpenAPI adapter hub for Streamable HTTP."""
 
-    def __init__(self, config: str | Path | Mapping[str, Any]):
+    def __init__(
+        self,
+        config: str | Path | Mapping[str, Any],
+        *,
+        auth_keys: str | os.PathLike[str] | Mapping[str, Any] | None = None,
+    ):
         MCPServer.__init__(self)
-        self._init_adapter_hub(config, use_async=False)
+        self._init_adapter_hub(config, use_async=False, auth_keys=auth_keys)
         self._install_notification_router()
 
     def process_request(
@@ -403,9 +470,14 @@ class OpenAPIAdapterHub(_AdapterHubMixin, MCPServer):
 class AsyncOpenAPIAdapterHub(_AdapterHubMixin, AsyncMCPServer):
     """Asynchronous OpenAPI adapter hub for Streamable HTTP."""
 
-    def __init__(self, config: str | Path | Mapping[str, Any]):
+    def __init__(
+        self,
+        config: str | Path | Mapping[str, Any],
+        *,
+        auth_keys: str | os.PathLike[str] | Mapping[str, Any] | None = None,
+    ):
         AsyncMCPServer.__init__(self)
-        self._init_adapter_hub(config, use_async=True)
+        self._init_adapter_hub(config, use_async=True, auth_keys=auth_keys)
 
     async def process_request_async(
         self,

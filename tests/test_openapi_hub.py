@@ -267,3 +267,131 @@ def test_cli_accepts_exactly_spec_or_config_and_config_needs_http():
         main(["--config", "adapters.yaml", "--transport", "sse"])
     with pytest.raises(SystemExit, match="exactly one"):
         main(["--config", "adapters.yaml", "--spec", "openapi.json", "--http"])
+
+
+def _keyed_config(spec, keys) -> dict[str, object]:
+    return {
+        "auth_keys": keys,
+        "adapters": {
+            "inventory": {"path": "/inventory/mcp", "spec": spec, "server_name": "inventory", "mcp_token": "legacy-token"},
+            "secondary": {"path": "/secondary/mcp", "spec": spec, "server_name": "secondary", "keys": ["admin"]},
+        },
+    }
+
+
+KEYS = {"keys": {
+    "admin": {"key": "admin-secret", "roles": ["admin"]},
+    "reader": {"key": "reader-secret", "tools": ["search_operations"]},
+}}
+
+
+@pytest.mark.parametrize("hub_cls", [OpenAPIAdapterHub, AsyncOpenAPIAdapterHub])
+def test_hub_api_keys_restrict_adapters_and_tools(hub_cls):
+    hub = hub_cls(_keyed_config(oas3_spec(), KEYS))
+
+    def auth(path, value):
+        return hub.authenticate_request(method="POST", path=path, headers={"Authorization": value} if value else {})
+
+    admin_inventory = auth("/inventory/mcp", "Bearer admin-secret")
+    admin_secondary = auth("/secondary/mcp", "Bearer admin-secret")
+    reader = auth("/inventory/mcp", "Bearer reader-secret")
+    assert admin_inventory.name == "admin@inventory" and admin_inventory.roles == ("admin",)
+    # One key gets a distinct principal per mount, so sessions stay isolated.
+    assert admin_secondary.name == "admin@secondary"
+    assert reader.metadata["key"] == "reader"
+    # The adapter's mcp_token still works alongside the key file.
+    assert auth("/inventory/mcp", "Bearer legacy-token").name == "adapter:inventory"
+    # Restricted adapter: only listed keys; no mcp_token fallback; no anonymous access.
+    assert auth("/secondary/mcp", "Bearer reader-secret") is None
+    assert auth("/secondary/mcp", "Bearer legacy-token") is None
+    assert auth("/secondary/mcp", None) is None
+    assert auth("/inventory/mcp", "Bearer wrong") is None
+
+    assert hub.authorize_request(reader, rpc_method="tools/call", tool_name="search_operations") is True
+    assert hub.authorize_request(reader, rpc_method="tools/call", tool_name="call_operation") is False
+    assert hub.authorize_request(reader, rpc_method="tools/list", tool_name=None) is True
+    assert hub.authorize_request(admin_inventory, rpc_method="tools/call", tool_name="call_operation") is True
+
+
+def test_hub_auth_keys_file_is_relative_to_config(tmp_path: Path):
+    (tmp_path / "keys.json").write_text(json.dumps(KEYS))
+    config = tmp_path / "adapters.json"
+    config.write_text(json.dumps(_keyed_config(oas3_spec(), "keys.json")))
+    hub = OpenAPIAdapterHub(config)
+    assert hub.authenticate_request(method="POST", path="/secondary/mcp", headers={"authorization": "Bearer admin-secret"})
+
+    override = tmp_path / "other.json"
+    override.write_text(json.dumps({"keys": {"admin": {"key": "override-secret"}}}))
+    hub = OpenAPIAdapterHub(config, auth_keys=override)
+    assert hub.authenticate_request(method="POST", path="/secondary/mcp", headers={"authorization": "Bearer admin-secret"}) is None
+    assert hub.authenticate_request(method="POST", path="/secondary/mcp", headers={"authorization": "Bearer override-secret"})
+
+
+def test_hub_auth_config_errors(tmp_path: Path):
+    config = _keyed_config(oas3_spec(), None)
+    del config["auth_keys"]
+    with pytest.raises(AdapterConfigError, match="needs a top-level auth_keys"):
+        OpenAPIAdapterHub(config)
+    with pytest.raises(AdapterConfigError, match="auth_keys"):
+        OpenAPIAdapterHub(_keyed_config(oas3_spec(), str(tmp_path / "missing.yaml")))
+    with pytest.raises(AdapterConfigError, match="auth_keys: key admin"):
+        OpenAPIAdapterHub(_keyed_config(oas3_spec(), {"keys": {"admin": {"hash": "bad"}}}))
+    bad = _keyed_config(oas3_spec(), KEYS)
+    bad["adapters"]["secondary"]["keys"] = [1]
+    with pytest.raises(AdapterConfigError, match="list of key names"):
+        load_adapter_config(bad)
+
+
+def test_openapi_cli_auth_keys_end_to_end(tmp_path: Path):
+    spec_path = tmp_path / "openapi.json"
+    spec_path.write_text(json.dumps(oas3_spec()))
+    keys = tmp_path / "keys.json"
+    keys.write_text(json.dumps(KEYS))
+    config_path = tmp_path / "adapters.json"
+    config_path.write_text(json.dumps({"adapters": _keyed_config(str(spec_path), None)["adapters"]}))
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent.parent))
+    commands = {
+        "hub": ["--config", str(config_path)],
+        "spec": ["--spec", str(spec_path)],
+    }
+    for label, selection in commands.items():
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        process = subprocess.Popen(
+            [sys.executable, "-m", "umcp_openapi", *selection, "--auth-keys", str(keys), "--http", "--port", str(port)],
+            cwd=tmp_path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+        path = "/secondary/mcp" if label == "hub" else "/mcp"
+
+        def post(key, port=port, path=path):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            headers = {"Content-Type": "application/json", "Accept": "application/json"}
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+            connection.request("POST", path, body=_rpc("initialize"), headers=headers)
+            response = connection.getresponse()
+            response.read()
+            connection.close()
+            return response.status
+
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    status = post(None)
+                    break
+                except OSError:
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        raise AssertionError(process.stderr.read() if process.stderr else label) from None
+                    time.sleep(0.05)
+            assert status == 401, label
+            assert post("admin-secret") == 200, label
+            assert post("reader-secret") == (401 if label == "hub" else 200), label
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)

@@ -34,7 +34,9 @@ if __name__ == "__main__":
 ```
 
 It works the same way with `AsyncMCPServer` and with generated
-`OpenAPIMCPServer` subclasses.
+`OpenAPIMCPServer` subclasses. `umcp-openapi --auth-keys keys.yaml` applies it
+to a generated server or to an adapter hub; the hub can also restrict each
+mounted adapter to named keys (see [OPENAPI.md](OPENAPI.md#api-keys)).
 
 The key file comes from the first of these that is set:
 

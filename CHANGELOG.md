@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 - 2026-12-09
 
 * Add `umcp_auth.APIKeyAuthMixin`: API-key authentication for Streamable HTTP and SSE using the standard `Authorization: Bearer` header. Keys come from a YAML/JSON file as SHA-256 hashes, environment variables or plaintext (tests), with per-key roles, tool allow-lists and expiry.
 * Reload the key file when it changes. An invalid or missing file rejects every key; raw TCP is refused because it cannot carry a key.
 * Add the `umcp-auth` command to generate keys and hash existing ones.
+* Add `auth_keys` and per-adapter `keys` to the OpenAPI adapter hub, and `--auth-keys` to `umcp-openapi` for both `--config` and `--spec`. Per-adapter `mcp_token` keeps working alongside keys; key principals are scoped per mount.
 
 ## 0.3.1 - 2026-12-08
 
