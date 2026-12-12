@@ -14,6 +14,8 @@ Every MCP client that lets you set request headers can use it. A missing,
 unknown, disabled or expired key gets `401` with `WWW-Authenticate: Bearer`.
 A valid key calling a tool outside its allow-list gets `403`.
 
+For clients that use OAuth, see [OAuth resource server](#oauth-resource-server).
+
 ## Add it to a server
 
 Put the mixin before the server base class:
@@ -156,3 +158,82 @@ class HomeServer(APIKeyAuthMixin, MCPServer):
             return "admin" in principal.roles
         return True
 ```
+
+## OAuth resource server
+
+`umcp_auth.OAuthResourceMixin` lets a server accept access tokens from an
+external OAuth 2.1 authorization server, such as Keycloak, Authentik or Entra
+ID, as the MCP authorization specification describes. umcp only validates
+tokens. It does not issue them, register clients or run a login flow; the MCP
+client does that with the authorization server.
+
+```python
+from umcp import MCPServer
+from umcp_auth import APIKeyAuthMixin, IntrospectionTokenVerifier, OAuthResourceMixin
+
+
+class HomeServer(OAuthResourceMixin, APIKeyAuthMixin, MCPServer):
+    ...
+
+
+server = HomeServer(
+    oauth_resource="https://mcp.example.net/mcp",
+    oauth_authorization_servers=["https://auth.example.net/realms/home"],
+    oauth_token_verifier=IntrospectionTokenVerifier(
+        "https://auth.example.net/realms/home/protocol/openid-connect/token/introspect",
+        client_id="mcp-server",
+        client_secret_env="MCP_INTROSPECTION_SECRET",
+    ),
+    oauth_scopes_supported=["mcp:tools"],
+    oauth_required_scopes=["mcp:tools"],
+    auth_keys="keys.yaml",  # optional: API keys keep working
+)
+server.run(["--http", "--host", "0.0.0.0", "--port", "8000"])
+```
+
+The mixin does four things:
+
+1. It serves [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) protected
+   resource metadata at `GET /.well-known/oauth-protected-resource` and at the
+   path-inserted form, `/.well-known/oauth-protected-resource/mcp` in this
+   example. Clients use it to find the authorization server.
+2. It answers a missing or invalid token with `401` and
+   `WWW-Authenticate: Bearer resource_metadata="…", scope="…"`.
+3. It checks each token with the verifier. The token's `aud` must contain
+   `oauth_resource` or a value in `oauth_audiences`; `exp`, `nbf` and
+   `active: false` are enforced. The principal name is `sub`, else `client_id`.
+4. It answers a token without every `oauth_required_scopes` entry with `403`
+   and `error="insufficient_scope"`, so the client can ask for a wider grant.
+
+`oauth_resource` and the authorization server URLs must use `https`, except
+on loopback hosts during development.
+
+### Token verifiers
+
+A verifier is any callable that takes the raw token and returns its claims as
+a mapping, or `None` to reject it. `IntrospectionTokenVerifier` calls an
+[RFC 7662](https://www.rfc-editor.org/rfc/rfc7662) introspection endpoint with
+HTTP Basic client authentication. It uses only the standard library:
+
+- it refuses redirects and reads at most 64 KiB of response;
+- it requires `https` except on loopback hosts;
+- it caches active results for up to 60 seconds, never past the token's `exp`,
+  keyed by a SHA-256 hash of the token, and holds at most 1,024 entries;
+- it does not cache inactive results;
+- it fails closed on network and protocol errors, and never logs tokens.
+
+To validate JWTs locally instead, pass a function that checks the signature
+with a JWT library and returns the claims. On `AsyncMCPServer`, a coroutine
+function is awaited and a plain function runs in a worker thread. A class
+whose `__call__` is `async` is not detected as a coroutine function; wrap it
+in an `async def` to avoid the thread hop.
+
+### API keys alongside OAuth
+
+List `OAuthResourceMixin` before `APIKeyAuthMixin`; the reverse order raises
+`TypeError`. A bearer token that fails OAuth validation is then tried as an
+API key, so LAN clients keep using keys while remote clients use OAuth.
+Scope rules apply only to OAuth principals. API-key principals keep their
+roles and tool allow-lists.
+
+Raw TCP stays refused. stdio is not authenticated.

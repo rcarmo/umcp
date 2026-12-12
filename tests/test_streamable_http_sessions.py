@@ -192,6 +192,22 @@ def test_http_11_reuses_connection_and_explicitly_closes(streamable_server: tupl
     connection.close()
 
 
+def test_keep_alive_requests_do_not_wait_for_delayed_acks(streamable_server: tuple[str, int]) -> None:
+    # Regression: the sync server wrote headers and body separately with
+    # Nagle's algorithm on, so each response waited ~40 ms for a delayed ACK.
+    _mode, port = streamable_server
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+    session_id, _payload = _initialize(connection)
+    started = time.monotonic()
+    for request_id in range(2, 42):
+        response = _post(connection, {"jsonrpc": "2.0", "id": request_id, "method": "tools/list"}, session_id=session_id)
+        response.read()
+        assert response.status == 200
+    # 40 stalled requests take at least 1.6 s; unstalled ones take milliseconds.
+    assert time.monotonic() - started < 1.0
+    connection.close()
+
+
 def test_http_10_close_and_keep_alive_are_explicit(streamable_server: tuple[str, int]) -> None:
     _mode, port = streamable_server
     with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:

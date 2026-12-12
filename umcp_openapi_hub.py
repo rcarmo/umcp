@@ -403,13 +403,15 @@ class _AdapterHubMixin:
                 method: str,
                 params: dict[str, Any] | None = None,
                 session_ids: set[str] | None = None,
+                *,
+                related: bool = False,
                 _hub=self,
             ) -> None:
                 if session_ids is None:
                     session_id = get_request_context().session_id
                     if session_id is not None:
                         session_ids = {session_id}
-                _hub._send_notification(method, params, session_ids)
+                _hub._send_notification(method, params, session_ids, related=related)
 
             child._send_notification = send_notification  # type: ignore[method-assign]
 
@@ -434,11 +436,6 @@ class _AdapterHubMixin:
     def get_instructions(self) -> str:
         paths = ", ".join(self._adapter_mount_order)
         return f"This endpoint hub mounts OpenAPI adapters at: {paths}."
-
-    def get_config(self) -> dict[str, Any]:
-        config = super().get_config()  # type: ignore[misc]
-        config["serverInfo"]["name"] = self.server_name
-        return config
 
 
 class OpenAPIAdapterHub(_AdapterHubMixin, MCPServer):
@@ -499,13 +496,15 @@ class AsyncOpenAPIAdapterHub(_AdapterHubMixin, AsyncMCPServer):
                 method: str,
                 params: dict[str, Any] | None = None,
                 session_ids: set[str] | None = None,
+                *,
+                related: bool = False,
                 _hub=self,
             ) -> None:
                 if session_ids is None:
                     session_id = get_request_context().session_id
                     if session_id is not None:
                         session_ids = {session_id}
-                await _hub._send_notification_async(method, params, session_ids)
+                await _hub._send_notification_async(method, params, session_ids, related=related)
 
             child._send_notification_async = send_notification  # type: ignore[method-assign]
 

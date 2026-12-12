@@ -512,7 +512,10 @@ def test_async_http_rejects_missing_version_bad_accept_and_unauthorized() -> Non
     assert b"406 Not Acceptable" in b"".join(asyncio.run(_run_async(s, req, body)).chunks)
     req = f"POST /mcp HTTP/1.1\nContent-Type: text/plain\nAccept: application/json\nAuthorization: Bearer ok\nContent-Length: {len(body)}"
     assert b"415 Unsupported Media Type" in b"".join(asyncio.run(_run_async(s, req, body)).chunks)
+    # No MCP-Protocol-Version and no session: the spec says assume 2025-03-26.
     req = f"POST /mcp HTTP/1.1\nContent-Type: application/json\nAccept: application/json\nAuthorization: Bearer ok\nContent-Length: {len(body)}"
+    assert b"200 OK" in b"".join(asyncio.run(_run_async(s, req, body)).chunks)
+    req = f"POST /mcp HTTP/1.1\nContent-Type: application/json\nAccept: application/json\nAuthorization: Bearer ok\nMCP-Protocol-Version: 1999-01-01\nContent-Length: {len(body)}"
     assert b"400 Bad Request" in b"".join(asyncio.run(_run_async(s, req, body)).chunks)
     req = f"POST /mcp HTTP/1.1\nContent-Type: application/json\nAccept: application/json\nMCP-Protocol-Version: 2025-03-26\nContent-Length: {len(body)}"
     assert b"401 Unauthorized" in b"".join(asyncio.run(_run_async(s, req, body)).chunks)

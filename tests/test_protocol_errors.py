@@ -6,7 +6,7 @@ Covers the failure cases the happy-path suites don't exercise:
 * wrong jsonrpc version
 * unknown methods (-32601)
 * tools/call without name (-32602)
-* tools/call with unknown name (-32601)
+* tools/call with unknown name (-32602, as in every MCP revision)
 * tools/call with unknown argument (additionalProperties: false)
 * tool method that raises -- the wire-level handler must trap it
 * prompts/get with unknown name
@@ -128,7 +128,8 @@ def test_sync_tools_call_unknown_tool() -> None:
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "no_such_tool"},
     })
-    assert resp["error"]["code"] == -32601
+    assert resp["error"]["code"] == -32602
+    assert resp["error"]["message"] == "Unknown tool: no_such_tool"
 
 
 def test_sync_tools_call_with_unknown_argument_is_rejected() -> None:
@@ -253,7 +254,7 @@ def test_async_tools_call_unknown_tool() -> None:
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "ghost"},
     })
-    assert resp["error"]["code"] == -32601
+    assert resp["error"]["code"] == -32602
 
 
 def test_async_tool_that_raises_does_not_crash_server() -> None:

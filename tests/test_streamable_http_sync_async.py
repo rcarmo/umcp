@@ -116,7 +116,6 @@ def test_async_streamable_http_explains_missing_and_unsupported_protocol_version
     server = AsyncHTTPServer()
     body = dumps({"jsonrpc": "2.0", "method": "tools/list", "id": 1}).encode()
     for version, expected_error in (
-        (None, "missing MCP-Protocol-Version header"),
         ("not-a-version", "unsupported MCP-Protocol-Version header"),
     ):
         headers = [
@@ -138,7 +137,7 @@ def test_async_streamable_http_explains_missing_and_unsupported_protocol_version
         assert b"400 Bad Request" in response_headers
         assert b"Content-Type: application/json" in response_headers
         assert payload["error"] == expected_error
-        assert payload["expected"] == "2025-03-26"
-        assert payload["supported"] == ["2025-03-26", "2024-11-05"]
+        assert payload["expected"] == "2025-11-25"
+        assert payload["supported"] == ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
         if version is not None:
             assert payload["received"] == version

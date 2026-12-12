@@ -47,6 +47,7 @@ with a handful of runnable examples in [`examples/`](examples/).
 ## 📋 Features
 
 - ✅ Full JSON-RPC 2.0 protocol over stdio, SSE, streamable HTTP, or TCP
+- ✅ MCP revisions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05, checked against the official Python and TypeScript SDK clients
 - ✅ Complete MCP protocol implementation (tools, prompts, **resources**, annotations)
 - ✅ Dynamic discovery via function naming convention (`tool_*`, `prompt_*`, `resource_*`, `resource_template_*`)
 - ✅ Runtime tool/prompt/resource registration with list-changed notifications
@@ -58,6 +59,8 @@ with a handful of runnable examples in [`examples/`](examples/).
 - ✅ Prompt templates for reusable, structured interactions
 - ✅ Both synchronous and asynchronous implementations -- pick by I/O shape (local disk vs. network)
 - ✅ OpenAPI 3 and Swagger 2 servers with progressive tool disclosure and generated prompts
+- ✅ Streamable HTTP stream resumption (`Last-Event-ID`) and optional form elicitation
+- ✅ API keys for LAN use, and an optional OAuth resource-server mixin for external authorization servers
 - ✅ Zero third-party dependencies (PyYAML is optional for YAML specifications)
 
 ---
@@ -158,13 +161,14 @@ HTTP/1.1 connections remain open for sequential requests unless either peer
 requests closure, framing becomes unsafe, or the idle/request-count limits are
 reached. HTTP/1.0 closes by default and supports explicit keep-alive.
 
-A successful `initialize` negotiates either `2025-03-26` or `2024-11-05`
-and returns an opaque `Mcp-Session-Id`. Later session requests bind that ID to
-the authenticated principal and negotiated version. `GET /mcp` opens one
-server-sent event stream for notifications; `DELETE /mcp` closes and removes
-the session. Clients may reconnect the stream while the session remains live,
-but events emitted during a gap are not replayed. Requests without a session
-remain available for backwards compatibility.
+A successful `initialize` negotiates `2025-11-25`, `2025-06-18`,
+`2025-03-26` or `2024-11-05` and returns an opaque `Mcp-Session-Id`. Later
+session requests bind that ID to the authenticated principal and negotiated
+version. `GET /mcp` opens one server-sent event stream for notifications and
+server requests; `DELETE /mcp` closes and removes the session. Events carry
+IDs, and a client that reconnects with `Last-Event-ID` gets the events it
+missed from a bounded per-session store. Requests without a session remain
+available for backwards compatibility.
 
 Request targets are matched on the URL path, so `/mcp?trace=1` is accepted
 and treated the same as `/mcp`. HTTP/1.1 requires exactly one `Host` header;
@@ -201,6 +205,12 @@ Keys are stored as SHA-256 hashes, read from environment variables, or, for
 tests, written in plaintext. Each key can have roles, a tool allow-list and an
 expiry date. The file reloads when it changes, and a broken file rejects every
 key. See [`docs/AUTH.md`](docs/AUTH.md).
+
+For clients that use OAuth, `OAuthResourceMixin` validates access tokens from
+an external authorization server, by RFC 7662 introspection or a verifier you
+supply, and publishes RFC 9728 protected resource metadata. umcp does not
+issue tokens. API keys can stay enabled alongside it. See
+[`docs/AUTH.md`](docs/AUTH.md#oauth-resource-server).
 
 ---
 
@@ -591,6 +601,62 @@ def tool_<name>(self, param1: type1, param2: type2 = default) -> return_type:
     """
 ```
 
+### Tool results and errors
+
+A tool's return value becomes one text item. Dicts, lists and annotated return
+types also produce `structuredContent`. A non-object return type is advertised
+as `{"type": "object", "properties": {"result": …}}` and its value is sent as
+`{"result": value}`, because MCP requires object schemas. A plain `str` return
+has no `outputSchema`.
+
+Return an `MCPToolResult` for anything else:
+
+```python
+from umcp import MCPToolResult, resource_link, text_content
+
+def tool_report(self) -> MCPToolResult:
+    """Point at today's report."""
+    return MCPToolResult(content=[
+        text_content("The report is ready."),
+        resource_link("file:///reports/today.txt", "today", mime_type="text/plain"),
+    ])
+```
+
+Resource links are sent as text to clients older than 2025-06-18. On
+2025-11-25 a failing tool, including one called with invalid arguments, returns
+a result with `isError: true` that the model can read; older revisions get a
+JSON-RPC error. An unknown tool or prompt name is always `-32602`.
+
+`register_tool()` and `register_prompt()` accept `title` and `icons`;
+resources and templates accept `icons`. Set `server_name`, `server_version`,
+`server_title`, `server_description`, `server_website_url` and `server_icons`
+on the class to fill `serverInfo`.
+
+### Elicitation
+
+On 2025-06-18 and later, a tool can ask the user for structured input when the
+client supports it:
+
+```python
+def tool_delete(self, path: str) -> str:
+    """Delete a file after confirmation."""
+    if self.can_elicit():
+        answer = self.elicit(f"Delete {path}?", {
+            "type": "object",
+            "properties": {"confirm": {"type": "boolean"}},
+            "required": ["confirm"],
+        })
+        if not (answer.accepted and answer.content["confirm"]):
+            return "kept"
+    ...
+```
+
+`can_elicit()` is false unless the client declared the capability, and tools
+that never elicit need nothing. `AsyncMCPServer.elicit()` is awaited. It works
+over stdio and Streamable HTTP sessions with an open event stream; see
+[Elicitation](docs/STREAMABLE_HTTP.md#elicitation) for the schema rules,
+timeouts and cancellation. Never ask for secrets this way.
+
 ### Prompt method signature
 
 ```python
@@ -649,9 +715,17 @@ python -m pytest tests/test_resources.py -v
 | `test_streamable_http_sync_async.py` | matching sync/async Streamable HTTP dispatch |
 | `test_streamable_http_regressions.py` | auth, Origin, CORS, limits, context isolation, CLI, and remote-safe errors |
 | `test_streamable_http_sessions.py` | HTTP persistence, session binding, authenticated SSE, reconnect, expiry, and DELETE parity |
+| `test_protocol_revisions.py` | 2025-06-18 and 2025-11-25 behaviour: tool errors, resource links, output schemas, ping, serverInfo |
+| `test_stream_resumption.py` | event store, `Last-Event-ID` replay, isolation, overflow and expiry |
+| `test_elicitation.py` | capability gating, schema and reply validation, stdio and HTTP round trips, cancellation and timeout |
+| `test_oauth_resource.py` | RFC 9728 metadata, challenges, token claims, introspection, OAuth with API keys over HTTP |
+| `test_mcp_2026_fixtures.py` | 2026-07-28 fixture file and the fallback behaviour dual-era clients rely on |
+| `test_sdk_conformance.py` | official Python and TypeScript SDK clients over stdio and HTTP for each revision (`make conformance`) |
 | `simple_async_test.py` | smoke tests for the async base |
 
-The suite covers both bases and runs on Python 3.10, 3.11, and 3.12.
+The suite covers both bases; CI runs it on Python 3.10, 3.11 and 3.12. `make conformance`
+installs pinned official SDK clients under the project temp root and runs the
+conformance cases; plain `make test` skips them.
 
 ---
 
@@ -754,11 +828,14 @@ Then `/mcp my-weather-server get weather for New York` from Copilot Chat.
 * No streaming tool response bodies or partial tool results. Server-originated
   progress, logging, and list-change notifications can still use an attached
   event stream.
-* Built-in authentication is limited to static API keys
-  ([`docs/AUTH.md`](docs/AUTH.md)); there is no OAuth authorization server.
-  Streamable HTTP and legacy SSE expose `authenticate_request()` and
-  `authorize_request()` hooks for other schemes, and reverse proxies can
-  supply trusted identity.
+* Built-in authentication covers static API keys and validation of tokens
+  from an external OAuth authorization server ([`docs/AUTH.md`](docs/AUTH.md)).
+  umcp does not issue tokens. Streamable HTTP and legacy SSE expose
+  `authenticate_request()` and `authorize_request()` hooks for other schemes,
+  and reverse proxies can supply trusted identity.
+* Protocol revision 2026-07-28 is not implemented; see
+  [`docs/MCP_2026_07_28.md`](docs/MCP_2026_07_28.md). Sampling, roots, tasks
+  and URL-mode elicitation are not implemented in any revision.
 * Synchronous stdio and file input process one request at a time. The
   synchronous TCP and HTTP servers are threaded; use `AsyncMCPServer` when
   overlapping network I/O is the dominant workload.

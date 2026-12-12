@@ -177,7 +177,6 @@ def test_sync_streamable_http_round_trip_and_error_paths() -> None:
         assert b"200 OK" in response and b'"tools"' in response
 
         for version, expected_error in (
-            (None, "missing MCP-Protocol-Version header"),
             ("not-a-version", "unsupported MCP-Protocol-Version header"),
         ):
             version_header = (
@@ -201,8 +200,8 @@ def test_sync_streamable_http_round_trip_and_error_paths() -> None:
             assert b"400 Bad Request" in response_headers
             assert b"Content-Type: application/json" in response_headers
             assert payload["error"] == expected_error
-            assert payload["expected"] == "2025-03-26"
-            assert payload["supported"] == ["2025-03-26", "2024-11-05"]
+            assert payload["expected"] == "2025-11-25"
+            assert payload["supported"] == ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
             if version is not None:
                 assert payload["received"] == version
 
@@ -367,7 +366,7 @@ def test_sync_streamable_http_legacy_auth_alias_cors_errors_and_length_guards() 
             body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "forbidden"}}).encode("utf-8")
             requests = [
                 (
-                    b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://allowed\r\nContent-Length: 0\r\n\r\n",
+                    b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://allowed\r\nAuthorization: Bearer ok\r\nContent-Length: 0\r\n\r\n",
                     b"400 Bad Request",
                 ),
                 (

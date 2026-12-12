@@ -30,6 +30,12 @@ added or revoked without a restart. If a reload fails, every request is denied
 until the file is fixed. Raw TCP carries no headers, so the mixin refuses that
 transport; stdio is a local pipe and is not authenticated.
 
+:class:`OAuthResourceMixin` adds the MCP OAuth resource-server role for
+deployments with an external authorization server: RFC 9728 protected-resource
+metadata, ``WWW-Authenticate`` challenges and access-token validation through
+a pluggable verifier, such as the stdlib :class:`IntrospectionTokenVerifier`
+(RFC 7662). umcp never issues tokens. API keys keep working alongside it.
+
 Usage::
 
     class MyServer(APIKeyAuthMixin, MCPServer):
@@ -42,6 +48,8 @@ Usage::
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -50,20 +58,28 @@ import re
 import secrets
 import sys
 import threading
-from collections.abc import Mapping
+import time
+import urllib.error
+import urllib.request
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from fnmatch import fnmatchcase
+from inspect import isawaitable, iscoroutinefunction
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlencode, urlsplit
 
-from umcp_shared import MCPPrincipal
+from umcp_shared import MCPHTTPResponse, MCPPrincipal
 
 __all__ = [
     "APIKeyAuthMixin",
     "APIKeyConfigError",
     "APIKeyEntry",
     "APIKeyStore",
+    "IntrospectionTokenVerifier",
+    "OAuthResourceMixin",
     "generate_key",
     "hash_key",
     "main",
@@ -352,7 +368,8 @@ class APIKeyAuthMixin:
         remaining, source = _pop_auth_args(args)
         if source:
             self.load_api_keys(source)
-        if self._api_keys is None and any(arg in ("--port", "-p") for arg in remaining) and not getattr(self, "_api_key_warned", False):
+        oauth_enabled = getattr(self, "_oauth_verifier", None) is not None
+        if self._api_keys is None and not oauth_enabled and any(arg in ("--port", "-p") for arg in remaining) and not getattr(self, "_api_key_warned", False):
             self._api_key_warned = True
             self.logger.warning("No API key file configured (--auth-keys or %s); all HTTP requests will be rejected", ENV_VAR)
         return remaining
@@ -362,6 +379,319 @@ class APIKeyAuthMixin:
 
     async def run_async(self, args: list[str] | None = None) -> None:
         await super().run_async(self._configure_from_args(args))  # type: ignore[misc]
+
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+METADATA_PATH = "/.well-known/oauth-protected-resource"
+
+
+def _canonical_uri(uri: str) -> str:
+    parts = urlsplit(uri)
+    path = parts.path.rstrip("/")
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{path}"
+
+
+def _secure_url(url: str, label: str) -> str:
+    parts = urlsplit(url)
+    if parts.scheme not in ("https", "http") or not parts.hostname or parts.fragment:
+        raise ValueError(f"{label} must be an absolute http(s) URL without a fragment")
+    if parts.scheme == "http" and parts.hostname not in _LOOPBACK_HOSTS:
+        raise ValueError(f"{label} must use https unless it is on a loopback host")
+    return url
+
+
+def _granted_scopes(claims: Mapping[str, Any]) -> frozenset[str]:
+    scope = claims.get("scope")
+    if isinstance(scope, str):
+        return frozenset(scope.split())
+    scp = claims.get("scp")
+    if isinstance(scp, str):
+        return frozenset(scp.split())
+    if isinstance(scp, list):
+        return frozenset(item for item in scp if isinstance(item, str))
+    return frozenset()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+class IntrospectionTokenVerifier:
+    """Validate access tokens with an OAuth 2.0 introspection endpoint (RFC 7662).
+
+    Calls *endpoint* with HTTP Basic client authentication and returns the
+    claims of active tokens, or ``None``. Network and protocol errors fail
+    closed. Active results are cached for ``cache_seconds`` (never past the
+    token's ``exp``) under a hash of the token; tokens are never logged.
+    :class:`OAuthResourceMixin` checks audience, expiry and scopes.
+    """
+
+    def __init__(
+        self,
+        endpoint: str,
+        *,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        client_secret_env: str | None = None,
+        timeout: float = 5.0,
+        cache_seconds: float = 60.0,
+        max_cache_entries: int = 1024,
+        max_response_bytes: int = 64 * 1024,
+    ) -> None:
+        self.endpoint = _secure_url(endpoint, "introspection endpoint")
+        if client_secret_env is not None:
+            client_secret = os.environ.get(client_secret_env)
+            if not client_secret:
+                raise ValueError(f"environment variable {client_secret_env} is not set")
+        self._authorization: str | None = None
+        if client_id is not None:
+            # RFC 6749 section 2.3.1: form-encode both parts before base64.
+            pair = f"{quote(client_id, safe='')}:{quote(client_secret or '', safe='')}"
+            self._authorization = "Basic " + base64.b64encode(pair.encode()).decode("ascii")
+        self.timeout = timeout
+        self.cache_seconds = cache_seconds
+        self.max_cache_entries = max_cache_entries
+        self.max_response_bytes = max_response_bytes
+        self._cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._lock = threading.Lock()
+        self._opener = urllib.request.build_opener(_NoRedirect)
+
+    def __call__(self, token: str) -> dict[str, Any] | None:
+        key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                if cached[0] > now:
+                    self._cache.move_to_end(key)
+                    return cached[1]
+                del self._cache[key]
+        claims = self._introspect(token)
+        if claims is None:
+            return None
+        lifetime = self.cache_seconds
+        exp = claims.get("exp")
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+            lifetime = min(lifetime, exp - time.time())
+        if lifetime > 0 and self.max_cache_entries > 0:
+            with self._lock:
+                self._cache[key] = (now + lifetime, claims)
+                self._cache.move_to_end(key)
+                while len(self._cache) > self.max_cache_entries:
+                    self._cache.popitem(last=False)
+        return claims
+
+    def _introspect(self, token: str) -> dict[str, Any] | None:
+        body = urlencode({"token": token, "token_type_hint": "access_token"}).encode("ascii")
+        request = urllib.request.Request(self.endpoint, data=body, method="POST")
+        request.add_header("Content-Type", "application/x-www-form-urlencoded")
+        request.add_header("Accept", "application/json")
+        if self._authorization:
+            request.add_header("Authorization", self._authorization)
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                payload = response.read(self.max_response_bytes + 1)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            logger.warning("Token introspection at %s failed: %s", self.endpoint, type(exc).__name__)
+            return None
+        if len(payload) > self.max_response_bytes:
+            logger.warning("Token introspection response from %s is too large", self.endpoint)
+            return None
+        try:
+            claims = json.loads(payload)
+        except ValueError:
+            logger.warning("Token introspection response from %s is not JSON", self.endpoint)
+            return None
+        if not isinstance(claims, dict) or claims.get("active") is not True:
+            return None
+        return claims
+
+
+TokenVerifier = Callable[[str], Any]
+
+
+class OAuthResourceMixin:
+    """Act as an MCP OAuth 2.1 resource server for an external authorization server.
+
+    Serves RFC 9728 metadata at ``/.well-known/oauth-protected-resource``
+    (root and the resource's path-inserted form), adds ``resource_metadata``
+    to 401 challenges, validates bearer tokens with ``oauth_token_verifier``
+    and answers missing required scopes with 403 ``insufficient_scope``.
+
+    The verifier receives the raw token and returns its claims (a mapping) or
+    ``None``; it may be a coroutine function on the async server, and blocking
+    verifiers run in a worker thread there. The mixin then requires ``aud`` to
+    contain ``oauth_resource`` or one of ``oauth_audiences``, rejects expired
+    or not-yet-valid tokens and maps ``sub`` (else ``client_id``) to the
+    principal name. To accept API keys too, list this mixin before
+    :class:`APIKeyAuthMixin`; any bearer token that fails OAuth validation is
+    then tried as an API key.
+    """
+
+    oauth_resource: str | None = None
+    oauth_authorization_servers: Sequence[str] = ()
+    oauth_audiences: Sequence[str] = ()
+    oauth_scopes_supported: Sequence[str] = ()
+    oauth_required_scopes: Sequence[str] = ()
+    oauth_resource_name: str | None = None
+    oauth_metadata_max_age: int = 3600
+
+    def __init__(
+        self,
+        *args: Any,
+        oauth_resource: str | None = None,
+        oauth_authorization_servers: Sequence[str] | None = None,
+        oauth_token_verifier: TokenVerifier | None = None,
+        oauth_audiences: Sequence[str] | None = None,
+        oauth_scopes_supported: Sequence[str] | None = None,
+        oauth_required_scopes: Sequence[str] | None = None,
+        **kwargs: Any,
+    ):
+        super().__init__(*args, **kwargs)
+        mro = type(self).__mro__
+        if APIKeyAuthMixin in mro and mro.index(APIKeyAuthMixin) < mro.index(OAuthResourceMixin):
+            raise TypeError("list OAuthResourceMixin before APIKeyAuthMixin in the class bases")
+        resource = oauth_resource or self.oauth_resource
+        servers = tuple(oauth_authorization_servers or self.oauth_authorization_servers)
+        if not resource or not servers or oauth_token_verifier is None:
+            raise ValueError("OAuthResourceMixin needs oauth_resource, oauth_authorization_servers and oauth_token_verifier")
+        self.oauth_resource = _secure_url(resource, "oauth_resource")
+        if urlsplit(resource).query:
+            raise ValueError("oauth_resource must not contain a query")
+        self.oauth_authorization_servers = tuple(_secure_url(server, "authorization server") for server in servers)
+        self.oauth_audiences = tuple(oauth_audiences or self.oauth_audiences)
+        self.oauth_scopes_supported = tuple(oauth_scopes_supported or self.oauth_scopes_supported)
+        self.oauth_required_scopes = tuple(oauth_required_scopes or self.oauth_required_scopes)
+        for scope in (*self.oauth_scopes_supported, *self.oauth_required_scopes):
+            if not scope or any(ch in scope for ch in ' "\\\r\n'):
+                raise ValueError(f"invalid OAuth scope {scope!r}")
+        self._oauth_verifier = oauth_token_verifier
+        self._oauth_accepted_audiences = frozenset(
+            {_canonical_uri(self.oauth_resource), *self.oauth_audiences}
+        )
+        parts = urlsplit(self.oauth_resource)
+        suffix = parts.path.rstrip("/")
+        self._oauth_metadata_paths = frozenset({METADATA_PATH, METADATA_PATH + suffix})
+        self.oauth_resource_metadata_url = f"{parts.scheme}://{parts.netloc}{METADATA_PATH}{suffix}"
+
+    # -- discovery -------------------------------------------------------------
+
+    def protected_resource_metadata(self) -> dict[str, Any]:
+        """Return the RFC 9728 protected-resource metadata document."""
+        metadata: dict[str, Any] = {
+            "resource": self.oauth_resource,
+            "authorization_servers": list(self.oauth_authorization_servers),
+            "bearer_methods_supported": ["header"],
+        }
+        if self.oauth_scopes_supported:
+            metadata["scopes_supported"] = list(self.oauth_scopes_supported)
+        if self.oauth_resource_name:
+            metadata["resource_name"] = self.oauth_resource_name
+        return metadata
+
+    def handle_http_request(self, *, method: str, path: str, headers: Mapping[str, str], body: bytes, peer: str | None) -> MCPHTTPResponse | None:
+        if method == "GET" and path in self._oauth_metadata_paths:
+            return MCPHTTPResponse(
+                200,
+                json.dumps(self.protected_resource_metadata()).encode("utf-8"),
+                "application/json",
+                headers=(("Cache-Control", f"max-age={int(self.oauth_metadata_max_age)}"),),
+            )
+        return super().handle_http_request(method=method, path=path, headers=headers, body=body, peer=peer)  # type: ignore[misc]
+
+    def www_authenticate_challenge(self) -> str:
+        challenge = f'Bearer resource_metadata="{self.oauth_resource_metadata_url}"'
+        if self.oauth_required_scopes:
+            challenge += f', scope="{" ".join(self.oauth_required_scopes)}"'
+        return challenge
+
+    def forbidden_challenge(self, principal: MCPPrincipal | None) -> str | None:
+        if principal is None or principal.metadata.get("auth") != "oauth":
+            return super().forbidden_challenge(principal)  # type: ignore[misc]
+        return (
+            f'Bearer error="insufficient_scope", scope="{" ".join(self.oauth_required_scopes)}", '
+            f'resource_metadata="{self.oauth_resource_metadata_url}"'
+        )
+
+    # -- validation ------------------------------------------------------------
+
+    def oauth_principal(self, claims: Any) -> MCPPrincipal | None:
+        """Validate verifier *claims* for this resource and build the principal."""
+        if not isinstance(claims, Mapping) or claims.get("active", True) is not True:
+            return None
+        audience = claims.get("aud")
+        audiences = [audience] if isinstance(audience, str) else audience if isinstance(audience, list) else []
+        accepted = self._oauth_accepted_audiences
+        if not any(isinstance(item, str) and (item in accepted or _canonical_uri(item) in accepted) for item in audiences):
+            self.logger.warning("Rejected OAuth token issued for another audience")  # type: ignore[attr-defined]
+            return None
+        now = time.time()
+        exp, nbf = claims.get("exp"), claims.get("nbf")
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp <= now:
+            return None
+        if isinstance(nbf, (int, float)) and not isinstance(nbf, bool) and nbf > now:
+            return None
+        name = claims.get("sub") or claims.get("client_id")
+        if not isinstance(name, str) or not name:
+            return None
+        metadata = {"auth": "oauth", "scope": " ".join(sorted(_granted_scopes(claims)))}
+        if isinstance(claims.get("client_id"), str):
+            metadata["client_id"] = claims["client_id"]
+        return MCPPrincipal(name=name, metadata=metadata)
+
+    def _fallback_authenticate(self, method: str, path: str, headers: Mapping[str, str], peer: str | None) -> Any:
+        if isinstance(self, APIKeyAuthMixin):
+            return super().authenticate_request(method=method, path=path, headers=headers, peer=peer)  # type: ignore[misc]
+        return None
+
+    def authenticate_request(self, *, method: str, path: str, headers: Mapping[str, str], peer: str | None = None) -> Any:
+        token = bearer_token(headers)
+        if hasattr(self, "authenticate_request_async"):
+            return self._authenticate_async(token, method, path, headers, peer)
+        if token is None:
+            return None
+        principal = self.oauth_principal(self._call_verifier(token))
+        return principal if principal is not None else self._fallback_authenticate(method, path, headers, peer)
+
+    async def _authenticate_async(self, token: str | None, method: str, path: str, headers: Mapping[str, str], peer: str | None) -> MCPPrincipal | None:
+        if token is None:
+            return None
+        if iscoroutinefunction(self._oauth_verifier):
+            claims = self._call_verifier(token)
+        else:
+            # Blocking verifiers (such as introspection) must not stall the event loop.
+            claims = await asyncio.to_thread(self._call_verifier, token)
+        if isawaitable(claims):
+            try:
+                claims = await claims
+            except Exception as exc:  # noqa: BLE001 - verifier failures must fail closed
+                self.logger.warning("OAuth token verifier failed: %s", type(exc).__name__)  # type: ignore[attr-defined]
+                claims = None
+        principal = self.oauth_principal(claims)
+        if principal is not None:
+            return principal
+        result = self._fallback_authenticate(method, path, headers, peer)
+        return await result if isawaitable(result) else result
+
+    def _call_verifier(self, token: str) -> Any:
+        try:
+            return self._oauth_verifier(token)
+        except Exception as exc:  # noqa: BLE001 - verifier failures must fail closed
+            self.logger.warning("OAuth token verifier failed: %s", type(exc).__name__)  # type: ignore[attr-defined]
+            return None
+
+    def authorize_request(self, principal: MCPPrincipal | None, *, rpc_method: str | None, tool_name: str | None) -> Any:
+        if principal is not None and principal.metadata.get("auth") == "oauth":
+            granted = set(principal.metadata.get("scope", "").split())
+            return set(self.oauth_required_scopes) <= granted
+        return super().authorize_request(principal, rpc_method=rpc_method, tool_name=tool_name)  # type: ignore[misc]
+
+    def run_socket(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("OAuth needs HTTP headers; use --http instead of --tcp")
+
+    async def run_socket_async(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("OAuth needs HTTP headers; use --http instead of --tcp")
 
 
 def main(argv: list[str] | None = None) -> int:

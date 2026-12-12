@@ -1,0 +1,832 @@
+{
+  "revision": "2026-07-28",
+  "specification": "https://modelcontextprotocol.io/specification/2026-07-28",
+  "status": "umcp does not advertise or implement 2026-07-28; see docs/MCP_2026_07_28.md",
+  "phases": {
+    "current": "Enforced now against umcp (legacy-era behaviour a dual-era client relies on).",
+    "planned": "Expected 2026-07-28 behaviour; specification for a future implementation, not run."
+  },
+  "fixture_server": "tests/conformance/fixture_server.py (tools add, confirm, log; resource report)",
+  "expect_keys": {
+    "http_status": "HTTP status (http transport only)",
+    "error": "true: any JSON-RPC error",
+    "error_code": "JSON-RPC error.code",
+    "error_code_not_in": "the response must not be a JSON-RPC error with any of these codes",
+    "error_data_keys": "keys required in error.data",
+    "result_subset": "recursive subset of result",
+    "result_keys": "keys required in result",
+    "result_contains": "result[key] is a list containing the value",
+    "result_meta_keys": "keys required in result._meta",
+    "absent_headers": "response headers that must be absent",
+    "input_request": "some inputRequests value has this method and a params subset",
+    "no_input_request_methods": "no inputRequests value uses these methods",
+    "no_server_requests": "no JSON-RPC request is sent from server to client",
+    "no_notifications": "none of these notifications are sent for the request",
+    "sse_event_ids": "false: SSE events have no id field"
+  },
+  "placeholders": {
+    "$requestState": "requestState from the depends_on case",
+    "$tampered_requestState": "that value with one character changed",
+    "$each_input_request": "an object mapping every inputRequests key from the depends_on case to the given value"
+  },
+  "cases": [
+    {
+      "id": "current-stdio-discover-probe-falls-back",
+      "phase": "current",
+      "transport": "stdio",
+      "spec": "basic/versioning#backward-compatibility",
+      "why": "A dual-era client probes with server/discover; a non-modern error makes it fall back to initialize.",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "d1",
+        "method": "server/discover",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "error_code": -32601,
+        "error_code_not_in": [
+          -32020,
+          -32021,
+          -32022
+        ]
+      }
+    },
+    {
+      "id": "current-initialize-does-not-negotiate-2026",
+      "phase": "current",
+      "transport": "stdio",
+      "spec": "basic/versioning#protocol-version-negotiation",
+      "why": "umcp does not advertise 2026-07-28; a client proposing it gets the newest legacy revision.",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "i1",
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2026-07-28",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "fixture-client",
+            "version": "1.0.0"
+          }
+        }
+      },
+      "expect": {
+        "result_subset": {
+          "protocolVersion": "2025-11-25"
+        }
+      }
+    },
+    {
+      "id": "current-http-modern-request-gets-non-modern-400",
+      "phase": "current",
+      "transport": "http",
+      "spec": "basic/transports/streamable-http#backward-compatibility",
+      "why": "A modern HTTP request must fail with a 4xx that carries no modern JSON-RPC error, so the client falls back to initialize.",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/list"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "h1",
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "http_status": 400,
+        "error_code_not_in": [
+          -32020,
+          -32021,
+          -32022
+        ]
+      }
+    },
+    {
+      "id": "discover-result",
+      "phase": "planned",
+      "transport": "any",
+      "spec": "server/discover",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "d2",
+        "method": "server/discover",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "result_subset": {
+          "resultType": "complete"
+        },
+        "result_keys": [
+          "supportedVersions",
+          "capabilities",
+          "ttlMs",
+          "cacheScope"
+        ],
+        "result_contains": {
+          "supportedVersions": "2026-07-28"
+        },
+        "result_meta_keys": [
+          "io.modelcontextprotocol/serverInfo"
+        ]
+      },
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "server/discover"
+      }
+    },
+    {
+      "id": "unsupported-version",
+      "phase": "planned",
+      "transport": "any",
+      "spec": "basic/versioning#protocol-version-negotiation",
+      "headers": {
+        "MCP-Protocol-Version": "1900-01-01",
+        "Mcp-Method": "tools/list"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "v1",
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "1900-01-01",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "http_status": 400,
+        "error_code": -32022,
+        "error_data_keys": [
+          "supported",
+          "requested"
+        ]
+      }
+    },
+    {
+      "id": "header-body-version-mismatch",
+      "phase": "planned",
+      "transport": "http",
+      "spec": "basic/transports/streamable-http#server-validation",
+      "headers": {
+        "MCP-Protocol-Version": "2025-11-25",
+        "Mcp-Method": "tools/list"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "m1",
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "http_status": 400,
+        "error_code": -32020
+      }
+    },
+    {
+      "id": "missing-mcp-method-header",
+      "phase": "planned",
+      "transport": "http",
+      "spec": "basic/transports/streamable-http#standard-request-headers",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "m2",
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "http_status": 400,
+        "error_code": -32020
+      }
+    },
+    {
+      "id": "mcp-name-mismatch",
+      "phase": "planned",
+      "transport": "http",
+      "spec": "basic/transports/streamable-http#server-validation",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "other"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "m3",
+        "method": "tools/call",
+        "params": {
+          "name": "add",
+          "arguments": {
+            "a": 1,
+            "b": 2
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "http_status": 400,
+        "error_code": -32020
+      }
+    },
+    {
+      "id": "unknown-method-http-404",
+      "phase": "planned",
+      "transport": "http",
+      "spec": "basic/transports/streamable-http#protocol-version-header",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "nope/nothing"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "u1",
+        "method": "nope/nothing",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "http_status": 404,
+        "error_code": -32601
+      }
+    },
+    {
+      "id": "stateless-no-session-header",
+      "phase": "planned",
+      "transport": "http",
+      "spec": "changelog#major-changes",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/list"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "s1",
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "http_status": 200,
+        "absent_headers": [
+          "Mcp-Session-Id"
+        ],
+        "result_subset": {
+          "resultType": "complete"
+        },
+        "result_keys": [
+          "tools",
+          "ttlMs",
+          "cacheScope"
+        ]
+      }
+    },
+    {
+      "id": "initialize-is-not-a-2026-method",
+      "phase": "planned",
+      "transport": "http",
+      "spec": "basic/versioning#compatibility-matrix",
+      "why": "A dual-era server still answers initialize for legacy clients; this pins that initialize under a 2026-07-28 header is rejected.",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "initialize"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "s2",
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2026-07-28",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "fixture-client",
+            "version": "1.0.0"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "error": true
+      }
+    },
+    {
+      "id": "tool-result-type-and-server-info",
+      "phase": "planned",
+      "transport": "any",
+      "spec": "server/tools",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "add"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "t1",
+        "method": "tools/call",
+        "params": {
+          "name": "add",
+          "arguments": {
+            "a": 2,
+            "b": 3
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "result_subset": {
+          "resultType": "complete",
+          "structuredContent": {
+            "result": 5
+          }
+        },
+        "result_meta_keys": [
+          "io.modelcontextprotocol/serverInfo"
+        ]
+      }
+    },
+    {
+      "id": "ping-removed",
+      "phase": "planned",
+      "transport": "any",
+      "spec": "changelog#major-changes",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "ping"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "p1",
+        "method": "ping",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "error_code": -32601
+      }
+    },
+    {
+      "id": "resource-not-found-is-invalid-params",
+      "phase": "planned",
+      "transport": "any",
+      "spec": "changelog#minor-changes",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "resources/read",
+        "Mcp-Name": "umcp://Fixture/missing"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "r1",
+        "method": "resources/read",
+        "params": {
+          "uri": "umcp://Fixture/missing",
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "error_code": -32602
+      }
+    },
+    {
+      "id": "no-log-messages-without-log-level",
+      "phase": "planned",
+      "transport": "any",
+      "spec": "server/utilities/logging",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "log"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "l1",
+        "method": "tools/call",
+        "params": {
+          "name": "log",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "result_subset": {
+          "resultType": "complete"
+        },
+        "no_notifications": [
+          "notifications/message"
+        ]
+      }
+    },
+    {
+      "id": "mrtr-elicitation-input-required",
+      "phase": "planned",
+      "transport": "any",
+      "spec": "basic/patterns/mrtr",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "confirm"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "e1",
+        "method": "tools/call",
+        "params": {
+          "name": "confirm",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {
+              "elicitation": {
+                "form": {}
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "result_subset": {
+          "resultType": "input_required"
+        },
+        "result_keys": [
+          "inputRequests",
+          "requestState"
+        ],
+        "input_request": {
+          "method": "elicitation/create",
+          "params_subset": {
+            "mode": "form",
+            "requestedSchema": {
+              "type": "object",
+              "properties": {
+                "ok": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "ok"
+              ]
+            }
+          }
+        },
+        "no_server_requests": true
+      }
+    },
+    {
+      "id": "mrtr-elicitation-retry-completes",
+      "phase": "planned",
+      "transport": "any",
+      "spec": "basic/patterns/mrtr",
+      "depends_on": "mrtr-elicitation-input-required",
+      "why": "Retry with a new id, echoing requestState and answering every inputRequests key.",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "e2",
+        "method": "tools/call",
+        "params": {
+          "name": "confirm",
+          "arguments": {},
+          "inputResponses": {
+            "$each_input_request": {
+              "action": "accept",
+              "content": {
+                "ok": true
+              }
+            }
+          },
+          "requestState": "$requestState",
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {
+              "elicitation": {
+                "form": {}
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "result_subset": {
+          "resultType": "complete"
+        }
+      },
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "confirm"
+      }
+    },
+    {
+      "id": "mrtr-tampered-request-state",
+      "phase": "planned",
+      "transport": "any",
+      "spec": "basic/patterns/mrtr#server-requirements-basic-workflow",
+      "depends_on": "mrtr-elicitation-input-required",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "e3",
+        "method": "tools/call",
+        "params": {
+          "name": "confirm",
+          "arguments": {},
+          "inputResponses": {
+            "$each_input_request": {
+              "action": "accept",
+              "content": {
+                "ok": true
+              }
+            }
+          },
+          "requestState": "$tampered_requestState",
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {
+              "elicitation": {
+                "form": {}
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "error": true
+      },
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "confirm"
+      }
+    },
+    {
+      "id": "mrtr-request-state-bound-to-principal",
+      "phase": "planned",
+      "transport": "http",
+      "spec": "basic/patterns/mrtr#server-requirements-basic-workflow",
+      "depends_on": "mrtr-elicitation-input-required",
+      "principal": "other",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "e4",
+        "method": "tools/call",
+        "params": {
+          "name": "confirm",
+          "arguments": {},
+          "inputResponses": {
+            "$each_input_request": {
+              "action": "accept",
+              "content": {
+                "ok": true
+              }
+            }
+          },
+          "requestState": "$requestState",
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {
+              "elicitation": {
+                "form": {}
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "error": true
+      },
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "confirm"
+      }
+    },
+    {
+      "id": "mrtr-no-capability-no-elicitation",
+      "phase": "planned",
+      "transport": "any",
+      "spec": "basic/patterns/mrtr#server-requirements-basic-workflow",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "confirm"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "e5",
+        "method": "tools/call",
+        "params": {
+          "name": "confirm",
+          "arguments": {},
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expect": {
+        "result_subset": {
+          "resultType": "complete"
+        },
+        "no_input_request_methods": [
+          "elicitation/create"
+        ]
+      }
+    },
+    {
+      "id": "mrtr-not-on-list-methods",
+      "phase": "planned",
+      "transport": "any",
+      "spec": "basic/patterns/mrtr",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/list"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "e6",
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {
+              "elicitation": {}
+            }
+          }
+        }
+      },
+      "expect": {
+        "result_subset": {
+          "resultType": "complete"
+        }
+      }
+    },
+    {
+      "id": "no-sse-event-ids",
+      "phase": "planned",
+      "transport": "http",
+      "spec": "changelog#major-changes",
+      "why": "2026-07-28 removes resumability: SSE responses carry no id fields and Last-Event-ID is ignored.",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "add",
+        "Accept": "application/json, text/event-stream"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "n1",
+        "method": "tools/call",
+        "params": {
+          "name": "add",
+          "arguments": {
+            "a": 1,
+            "b": 1
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              "name": "fixture-client",
+              "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+          },
+          "progressToken": "p"
+        }
+      },
+      "expect": {
+        "sse_event_ids": false
+      }
+    }
+  ]
+}

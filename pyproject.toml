@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "umcp"
-version = "0.3.2"
+version = "0.4.0"
 description = "Lightweight zero-dependency Model Context Protocol (MCP) server in pure Python."
 readme = "readme.md"
 license = "MIT"
@@ -39,9 +39,15 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 addopts = "-ra --strict-markers"
 asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
 filterwarnings = [
     "error::DeprecationWarning:umcp",
     "error::DeprecationWarning:aioumcp",
+    "error::DeprecationWarning:umcp_shared",
+    "error::DeprecationWarning:umcp_auth",
+    "error::DeprecationWarning:umcp_openapi",
+    "error::DeprecationWarning:umcp_openapi_hub",
+    "error::DeprecationWarning:umcp_apidoc",
 ]
 
 [tool.coverage.run]

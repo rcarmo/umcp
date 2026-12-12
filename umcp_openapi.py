@@ -81,7 +81,7 @@ _TOOL_NAME_MAX = 64
 _JSON_TYPES = {"application/json", "text/json"}
 _FORM_TYPE = "application/x-www-form-urlencoded"
 _MULTIPART_TYPE = "multipart/form-data"
-_USER_AGENT = "umcp-openapi/0.3.2"
+_USER_AGENT = "umcp-openapi/0.4.0"
 # Schema extension for "indexed" parameter families: an object argument whose
 # keys are indexes, sent as ``<name><index>=<value>`` (``{"0": v}`` -> ``net0=v``).
 INDEXED_EXTENSION = "x-umcp-indexed"
@@ -1135,11 +1135,6 @@ class _OpenAPIServerMixin:
         return sorted(seen)
 
     # -- MCP metadata --------------------------------------------------------
-
-    def get_config(self) -> dict[str, Any]:
-        config = super().get_config()  # type: ignore[misc]
-        config["serverInfo"]["name"] = self.server_name or self.__class__.__name__
-        return config
 
     def get_instructions(self) -> str:
         api = self.api

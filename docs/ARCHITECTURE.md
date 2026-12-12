@@ -85,8 +85,10 @@ A successful `initialize` issues an opaque `Mcp-Session-Id` bound to the
 authenticated principal and negotiated protocol version. Session-bound
 `GET /mcp` opens one server-sent event stream for notifications, and
 `DELETE /mcp` closes the stream and removes the session. Sessions expire after
-30 minutes of inactivity and are bounded to 1,024 live entries. A stream may
-reconnect while its session is alive, but notifications are not replayed.
+30 minutes of inactivity and are bounded to 1,024 live entries. Stream events
+carry IDs, and a stream that reconnects with `Last-Event-ID` gets the events it
+missed from a bounded per-session store. The same stream carries server
+requests such as `elicitation/create`.
 Stateless POST remains available for backwards compatibility. The complete
 connection, status-code, session, SSE, and CORS rules are documented in
 [`STREAMABLE_HTTP.md`](STREAMABLE_HTTP.md).

@@ -155,6 +155,7 @@ async def test_async_hub_matches_sync_routing(monkeypatch):
 
 
 def test_yaml_file_and_environment_token_errors(tmp_path: Path, monkeypatch):
+    pytest.importorskip("yaml")
     path = tmp_path / "adapters.yaml"
     path.write_text("""
 adapters:

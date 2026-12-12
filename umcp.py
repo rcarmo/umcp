@@ -55,9 +55,7 @@ from inspect import (
     Parameter,
     Signature,
     getdoc,
-    getmembers,
     isawaitable,
-    ismethod,
     signature,
 )
 from json import JSONDecodeError, dumps
@@ -71,29 +69,43 @@ from types import UnionType
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints, is_typeddict
 
 from umcp_shared import (
+    HTTP_DEFAULT_PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
+    WRAP_RESULT_KEY,
     MCPCancellationState,
     MCPHTTPResponse,
     MCPPrincipal,
     MCPRequestCancelled,
     MCPRequestContext,
     MCPRequestRuntime,
+    MCPToolResult,
+    SSEEventStore,
+    add_display_metadata,
+    advertised_tool,
     content_type_is_json,
+    current_protocol_version,
     exact_or_fallback,
     get_request_context,
     get_request_runtime,
     has_ambiguous_singleton_values,
     has_singleton_header_violations,
+    initialize_result_version,
     is_jsonrpc_object,
+    is_recommended_tool_name,
     is_valid_jsonrpc_id,
     is_valid_jsonrpc_response,
     media_accepts_event_stream,
     media_accepts_json,
+    object_output_schema,
     origin_is_allowed,
+    prefixed_methods,
+    protocol_version_at_least,
     protocol_version_error,
+    related_message_route,
     request_target_path,
     reset_request_context,
     reset_request_runtime,
+    server_implementation,
     set_request_context,
     set_request_runtime,
     validate_http_response,
@@ -106,6 +118,18 @@ from umcp_shared import (
 )
 from umcp_shared import (
     raise_if_cancelled as _raise_if_cancelled,
+)
+
+# Public helpers for building tool results, re-exported for ``from umcp import ...``.
+from umcp_shared import resource_link, text_content  # noqa: E402,F401  # isort: skip
+from umcp_shared import (  # noqa: E402,F401  # isort: skip
+    ElicitationError,
+    ElicitationResult,
+    ElicitationUnsupported,
+    client_supports_form_elicitation,
+    elicitation_request,
+    parse_elicitation_response,
+    validate_elicitation_schema,
 )
 
 _STRUCTURED_UNSET = object()
@@ -149,10 +173,20 @@ class _StreamableHTTPSession:
     queue: Queue
     disconnect_event: threading.Event
     stream_open: bool = False
+    events: SSEEventStore | None = None
+    client_capabilities: Any = None
 
 
 class MCPServer:
     """Core MCP server implementation using JSON-RPC 2.0 protocol."""
+
+    # Advertised ``serverInfo`` fields; see ``server_implementation``.
+    server_name: str | None = None
+    server_version: str | None = None
+    server_title: str | None = None
+    server_description: str | None = None
+    server_website_url: str | None = None
+    server_icons: list[dict[str, Any]] | None = None
 
     def __init__(self):
         # Get the directory where the script is located
@@ -164,6 +198,7 @@ class MCPServer:
 
         # SSE session registry: session_id -> (Queue[bytes], principal name).
         self._sse_sessions: dict[str, tuple[Queue, str]] = {}
+        self._sse_session_versions: dict[str, str] = {}
         self._sse_lock = threading.Lock()
         self._streamable_http_sessions: dict[str, _StreamableHTTPSession] = {}
         self._streamable_http_lock = threading.RLock()
@@ -172,6 +207,12 @@ class MCPServer:
         self.streamable_http_request_timeout_seconds = 30.0
         self.streamable_http_max_sessions = 1024
         self.streamable_http_max_requests_per_connection = 1000
+        # Stream resumption: GET-stream events kept per session for replay
+        # after Last-Event-ID. Set max_events to 0 to disable resumption.
+        self.streamable_http_event_store_max_events = 256
+        self.streamable_http_event_store_max_bytes = 64 * 1024
+        self.streamable_http_event_ttl_seconds = 300.0
+        self.streamable_http_retry_ms: int | None = None
         self._streamable_http_active = False
 
         # Resource subscriptions. For stdio / TCP / file mode we keep a
@@ -194,6 +235,10 @@ class MCPServer:
         self._request_registry_lock = threading.RLock()
         self._active_requests_by_id: dict[str | int, MCPCancellationState] = {}
         self._active_requests_by_progress_token: dict[str | int, set[str | int]] = {}
+        # Elicitation: capabilities from the stdio client's ``initialize`` and
+        # waiters for HTTP replies, keyed by (session id, request id).
+        self._stdio_client_capabilities: Any = None
+        self._elicitation_waiters: dict[tuple[str, str], list[Any]] = {}
 
     def _setup_logging(self) -> None:
         """Set up logging configuration."""
@@ -226,10 +271,7 @@ class MCPServer:
             capabilities["completions"] = {}
         return {
             "protocolVersion": SUPPORTED_PROTOCOL_VERSIONS[0],
-            "serverInfo": {
-                "name": self.__class__.__name__,
-                "version": "0.3.2"
-            },
+            "serverInfo": server_implementation(self),
             "capabilities": capabilities,
             "instructions": self.get_instructions()
         }
@@ -305,9 +347,7 @@ class MCPServer:
     def discover_tools(self) -> dict[str, Any]:
         """Discover tools via naming convention and runtime registration."""
         tools_by_name: dict[str, dict[str, Any]] = {}
-        for name, method in getmembers(self, predicate=ismethod):
-            if not name.startswith('tool_'):
-                continue
+        for name, method in prefixed_methods(self, 'tool_'):
             tool_name = name[5:]
             sig = signature(method)
             doc = getdoc(method) or f"Execute {tool_name} tool"
@@ -337,13 +377,18 @@ class MCPServer:
         input_schema: dict[str, Any] | None = None,
         output_schema: dict[str, Any] | None = None,
         annotations: dict[str, Any] | None = None,
+        title: str | None = None,
+        icons: list[dict[str, Any]] | None = None,
     ) -> None:
+        if not is_recommended_tool_name(name):
+            self.logger.warning("Tool name %r does not follow MCP naming guidance (1-128 of A-Z a-z 0-9 _ - .)", name)
         meta: dict[str, Any] = {
             "name": name,
             "description": description or (getdoc(callable_) or f"Execute {name} tool"),
             "inputSchema": dict(input_schema) if input_schema else self._extract_parameters_from_signature(signature(callable_), callable_) or self._empty_object_schema(),
         }
-        inferred_output_schema = output_schema if output_schema is not None else self._tool_output_schema(callable_)
+        add_display_metadata(meta, title=title, icons=icons)
+        inferred_output_schema = object_output_schema(output_schema) if output_schema is not None else self._tool_output_schema(callable_)
         if inferred_output_schema is not None:
             meta["outputSchema"] = dict(inferred_output_schema)
         tool_annotations = annotations if annotations is not None else self._infer_tool_annotations(name, callable_)
@@ -423,9 +468,7 @@ class MCPServer:
     def discover_prompts(self) -> dict[str, Any]:
         """Discover prompts via naming convention and runtime registration."""
         prompts_by_name: dict[str, dict[str, Any]] = {}
-        for name, method in getmembers(self, predicate=ismethod):
-            if not name.startswith('prompt_'):
-                continue
+        for name, method in prefixed_methods(self, 'prompt_'):
             prompt_name = name[7:]
             sig = signature(method)
             doc = getdoc(method) or f"Prompt template {prompt_name}"
@@ -449,6 +492,8 @@ class MCPServer:
         description: str | None = None,
         input_schema: dict[str, Any] | None = None,
         categories: list[str] | tuple[str, ...] | None = None,
+        title: str | None = None,
+        icons: list[dict[str, Any]] | None = None,
     ) -> None:
         doc = description or (getdoc(callable_) or f"Prompt template {name}")
         meta: dict[str, Any] = {
@@ -457,6 +502,7 @@ class MCPServer:
             "inputSchema": dict(input_schema) if input_schema else self._extract_parameters_from_signature(signature(callable_), callable_) or self._empty_object_schema(),
             "categories": list(categories) if categories is not None else self._extract_prompt_categories(doc),
         }
+        add_display_metadata(meta, title=title, icons=icons)
         self._dynamic_prompts[name] = (meta, callable_)
 
     def register_prompt_and_notify(self, name: str, callable_: Any, **kwargs: Any) -> None:
@@ -685,7 +731,7 @@ class MCPServer:
         elif hasattr(self, method_name):
             method = getattr(self, method_name)
         else:
-            error = self.create_error(-32601, f"Prompt not found: {prompt_name}")
+            error = self.create_error(-32602, f"Unknown prompt: {prompt_name}")
             return self.create_response(request_id, None, error)
 
         sig = signature(method)
@@ -833,10 +879,8 @@ class MCPServer:
     def _iter_resource_methods(self) -> list[tuple[str, Any]]:
         """Yield ``(name, bound_method)`` pairs for every static resource."""
         out: list[tuple[str, Any]] = []
-        for member_name, method in getmembers(self, predicate=ismethod):
+        for member_name, method in prefixed_methods(self, "resource_"):
             if member_name.startswith("resource_template_"):
-                continue
-            if not member_name.startswith("resource_"):
                 continue
             out.append((member_name[len("resource_"):], method))
         return out
@@ -844,9 +888,7 @@ class MCPServer:
     def _iter_resource_template_methods(self) -> list[tuple[str, Any, list[str]]]:
         """Yield ``(name, bound_method, [param_names])`` for every template."""
         out: list[tuple[str, Any, list[str]]] = []
-        for member_name, method in getmembers(self, predicate=ismethod):
-            if not member_name.startswith("resource_template_"):
-                continue
+        for member_name, method in prefixed_methods(self, "resource_template_"):
             sig = signature(method)
             params = [
                 p.name for p in sig.parameters.values()
@@ -884,6 +926,7 @@ class MCPServer:
         mime_type: str | None = None,
         size: int | None = None,
         annotations: dict[str, Any] | None = None,
+        icons: list[dict[str, Any]] | None = None,
     ) -> None:
         """Register a static resource at runtime.
 
@@ -902,6 +945,7 @@ class MCPServer:
             meta["size"] = size
         if annotations:
             meta["annotations"] = dict(annotations)
+        add_display_metadata(meta, icons=icons)
         self._dynamic_resources[uri] = (meta, callable_)
 
     def register_resource_template(
@@ -914,6 +958,7 @@ class MCPServer:
         description: str | None = None,
         mime_type: str | None = None,
         annotations: dict[str, Any] | None = None,
+        icons: list[dict[str, Any]] | None = None,
     ) -> None:
         """Register a parameterised resource template at runtime.
 
@@ -928,6 +973,7 @@ class MCPServer:
             meta["mimeType"] = mime_type
         if annotations:
             meta["annotations"] = dict(annotations)
+        add_display_metadata(meta, icons=icons)
         self._dynamic_resource_templates.append((meta, callable_))
 
     def _normalise_resource_content(
@@ -1163,6 +1209,8 @@ class MCPServer:
         method: str,
         params: dict[str, Any] | None = None,
         session_ids: set[str] | None = None,
+        *,
+        related: bool = False,
     ) -> None:
         """Emit a JSON-RPC notification on the active transport.
 
@@ -1174,6 +1222,18 @@ class MCPServer:
         if params is not None:
             notification["params"] = params
         payload_text = dumps(notification)
+        if related:
+            # Progress and request log messages belong to the request that
+            # caused them, never to other sessions.
+            route, target = related_message_route(method)
+            if route == "sink":
+                target(payload_text)  # type: ignore[operator]
+                return
+            if route == "drop":
+                self.logger.debug("Dropping %s: the HTTP request has no session or response stream", method)
+                return
+            if route == "sessions":
+                session_ids = target  # type: ignore[assignment]
 
         sse_blob = f"event: message\ndata: {payload_text}\n\n".encode()
         delivered_to_http = False
@@ -1194,13 +1254,16 @@ class MCPServer:
                 target_items = list(self._streamable_http_sessions.items())
                 if session_ids is not None:
                     target_items = [item for item in target_items if item[0] in session_ids]
-                queues = [session.queue for _sid, session in target_items if session.stream_open]
-            for queue in queues:
-                try:
-                    queue.put_nowait(sse_blob)
-                    delivered_to_http = True
-                except Full:
-                    self.logger.warning("Dropping Streamable HTTP notification because a session queue is full")
+                # Store and enqueue under one lock so a reconnecting GET sees
+                # each event exactly once: in its replay or on its queue.
+                for _sid, session in target_items:
+                    event = session.events.append(payload_text, now) if session.events is not None else sse_blob
+                    if not session.stream_open:
+                        continue
+                    try:
+                        session.queue.put_nowait(event)
+                    except Full:
+                        self._streamable_http_queue_overflow(session)
             return
 
         if delivered_to_http:
@@ -1211,6 +1274,48 @@ class MCPServer:
             _stdout_bin.flush()
         except Exception:  # noqa: BLE001
             self.logger.exception("Failed to emit notification %s", method)
+
+    def _new_sse_event_store(self) -> SSEEventStore | None:
+        if self.streamable_http_event_store_max_events <= 0:
+            return None
+        return SSEEventStore(
+            max_events=self.streamable_http_event_store_max_events,
+            max_bytes=self.streamable_http_event_store_max_bytes,
+            ttl_seconds=self.streamable_http_event_ttl_seconds,
+        )
+
+    def _streamable_http_queue_overflow(self, session: Any) -> None:
+        if session.events is not None:
+            # The event is stored: end the live stream so the client resumes
+            # with Last-Event-ID instead of silently missing it.
+            self.logger.warning("Streamable HTTP stream is too slow; closing it so the client can resume")
+            self._disconnect_streamable_http_session(session)
+        else:
+            self.logger.warning("Dropping Streamable HTTP notification because a session queue is full")
+
+    def _streamable_http_stream_opening(self, session: Any, session_id: str, last_event_id: str | None) -> tuple[bytes, bool]:
+        """Return the replay and priming bytes for a new GET stream, and whether it resumes one.
+
+        Callers hold the session lock, so no event can be stored between the
+        replay and the new stream's queue.
+        """
+        events = session.events
+        if events is None:
+            return b"", False
+        parts: list[bytes] = []
+        resumed = False
+        if last_event_id:
+            replay = events.replay_after(last_event_id, monotonic())
+            if replay is None:
+                self.logger.info("Streamable HTTP session %s sent an unknown Last-Event-ID; not replaying", session_id)
+            else:
+                parts, lost = replay
+                resumed = True
+                if lost:
+                    self.logger.warning("Streamable HTTP session %s resumed after events expired or overflowed", session_id)
+        if protocol_version_at_least(session.protocol_version, "2025-11-25"):
+            parts.append(events.priming_event(self.streamable_http_retry_ms))
+        return b"".join(parts), resumed
 
     def notify_tool_list_changed(self) -> None:
         """Tell connected clients the tool list has changed."""
@@ -1279,7 +1384,7 @@ class MCPServer:
         params: dict[str, Any] = {"level": level, "data": self._sanitize_log_data(data) if sanitize else data}
         if logger:
             params["logger"] = logger
-        self._send_notification("notifications/message", params)
+        self._send_notification("notifications/message", params, related=True)
 
     def log_message(self, level: str, data: Any, *, logger: str | None = None, sanitize: bool = True) -> None:
         self.notify_log_message(level, data, logger=logger, sanitize=sanitize)
@@ -1378,15 +1483,17 @@ class MCPServer:
     def _tool_output_schema(self, method: Any) -> dict[str, Any] | None:
         explicit = getattr(method, "_mcp_output_schema", None)
         if explicit is not None:
-            return dict(explicit)
+            return object_output_schema(explicit)
         try:
             type_hints = get_type_hints(method)
         except (NameError, AttributeError, TypeError):
             type_hints = {}
         return_type = type_hints.get("return", signature(method).return_annotation)
-        if return_type in (Parameter.empty, Signature.empty, Any):
+        if return_type in (Parameter.empty, Signature.empty, Any, MCPToolResult):
+            # An explicit MCPToolResult carries its own content; declare an
+            # outputSchema with the _mcp_output_schema attribute instead.
             return None
-        return self._type_to_json_schema(return_type)
+        return object_output_schema(self._type_to_json_schema(return_type))
 
     def _type_to_json_schema(self, param_type: Any) -> dict[str, Any]:
         """Convert Python type annotation to JSON schema property."""
@@ -1563,17 +1670,38 @@ class MCPServer:
                     self._validate_schema_subset(item, additional, f"{path}.{key}")
             return
 
+    def _tool_call_failure(self, request_id: str | int | None, code: int, message: str) -> dict[str, Any]:
+        """Report a tool argument or execution failure.
+
+        From MCP 2025-11-25 these are tool results with ``isError`` so the
+        model can correct itself; older revisions get a JSON-RPC error.
+        """
+        if protocol_version_at_least(current_protocol_version(), "2025-11-25"):
+            result = {"content": [{"type": "text", "text": message}], "isError": True}
+            return self.create_response(request_id, result, None)
+        return self.create_response(request_id, None, self.create_error(code, message))
+
     def _format_tool_result(self, method: Any, content: Any, output_schema: dict[str, Any] | None = None) -> dict[str, Any]:
         output_schema = dict(output_schema) if output_schema is not None else self._tool_output_schema(method)
+        if isinstance(content, MCPToolResult):
+            if output_schema is not None and not content.is_error:
+                if not content.has_structured_content:
+                    raise ValueError("outputSchema requires structured_content")
+                self._validate_schema_subset(content.structured_content, output_schema)
+            return content.to_result(current_protocol_version())
         structured = self._normalise_structured_tool_value(content)
+        wrap = output_schema is not None and bool(output_schema.get(WRAP_RESULT_KEY))
+        if wrap:
+            structured = {"result": structured if structured is not _STRUCTURED_UNSET else content}
         if output_schema is not None:
             candidate = structured if structured is not _STRUCTURED_UNSET else content
             self._validate_schema_subset(candidate, output_schema)
         if isinstance(content, str):
             stringified_content = content
         else:
+            text_value = structured["result"] if wrap else structured
             try:
-                stringified_content = dumps(structured if structured is not _STRUCTURED_UNSET else content, ensure_ascii=False)
+                stringified_content = dumps(text_value if text_value is not _STRUCTURED_UNSET else content, ensure_ascii=False)
             except TypeError:
                 stringified_content = str(content)
         result = {
@@ -1582,7 +1710,7 @@ class MCPServer:
                 "text": stringified_content
             }]
         }
-        if structured is not _STRUCTURED_UNSET and (isinstance(structured, dict) or (output_schema is not None and not isinstance(content, str))):
+        if isinstance(structured, dict):
             result["structuredContent"] = structured
         return result
 
@@ -1644,6 +1772,8 @@ class MCPServer:
         """Handle MCP initialize method."""
         client_info = params.get('clientInfo', {})
         self.logger.info("Initialize request from client: %s", client_info)
+        if get_request_context().transport == "stdio":
+            self._stdio_client_capabilities = params.get("capabilities")
         result = self.get_config()
         result["protocolVersion"] = exact_or_fallback(
             params.get("protocolVersion"), SUPPORTED_PROTOCOL_VERSIONS[0]
@@ -1655,7 +1785,7 @@ class MCPServer:
         try:
             result = self._page_list(
                 label="tools",
-                items=self.discover_tools()["tools"],
+                items=[advertised_tool(tool) for tool in self.discover_tools()["tools"]],
                 result_key="tools",
                 identity_keys=("name",),
                 params=params,
@@ -1686,7 +1816,7 @@ class MCPServer:
         elif hasattr(self, tool_method_name):
             method = getattr(self, tool_method_name)
         else:
-            error = self.create_error(-32601, f"Tool not found: {tool_name}")
+            error = self.create_error(-32602, f"Unknown tool: {tool_name}")
             return self.create_response(request_id, None, error)
 
         sig = signature(method)
@@ -1703,10 +1833,9 @@ class MCPServer:
             if key not in allowed_params
         )
         if unknown_params:
-            error = self.create_error(
-                -32602, "Unrecognized parameter(s): " + ", ".join(unknown_params)
+            return self._tool_call_failure(
+                request_id, -32602, "Unrecognized parameter(s): " + ", ".join(unknown_params)
             )
-            return self.create_response(request_id, None, error)
 
         try:
             type_hints = get_type_hints(method)
@@ -1735,8 +1864,7 @@ class MCPServer:
                 self.logger.info("TOOL EXEC: %s with kwargs: %s", tool_name, list(kwargs.keys()))
                 content = method(**kwargs)
         except ValueError as e:
-            error = self.create_error(-32602, str(e))
-            return self.create_response(request_id, None, error)
+            return self._tool_call_failure(request_id, -32602, str(e))
         except MCPRequestCancelled:
             raise
         except Exception as e:
@@ -1746,8 +1874,7 @@ class MCPServer:
                 "Tool execution failed",
                 f"Tool execution error for {tool_name}: {type(e).__name__}: {str(e)}",
             )
-            error = self.create_error(-32603, message)
-            return self.create_response(request_id, None, error)
+            return self._tool_call_failure(request_id, -32603, message)
 
         self.logger.info("TOOL SUCCESS: %s returned type: %s", tool_name, type(content).__name__)
 
@@ -1801,6 +1928,14 @@ class MCPServer:
         return True
 
     def handle_http_request(self, *, method: str, path: str, headers: Mapping[str, str], body: bytes, peer: str | None) -> MCPHTTPResponse | None:
+        return None
+
+    def www_authenticate_challenge(self) -> str:
+        """Return the ``WWW-Authenticate`` value sent with HTTP 401 responses."""
+        return "Bearer"
+
+    def forbidden_challenge(self, principal: MCPPrincipal | None) -> str | None:
+        """Return an optional ``WWW-Authenticate`` value for HTTP 403 responses."""
         return None
 
     # Back-compat aliases.
@@ -1886,6 +2021,138 @@ class MCPServer:
     def get_progress_token(self) -> str | int | None:
         return _get_progress_token()
 
+    # ==== Elicitation (server -> client requests) ====
+
+    #: Seconds to wait for the user's answer over Streamable HTTP.
+    elicitation_timeout_seconds: float = 300.0
+
+    def _client_capabilities(self) -> Any:
+        context = get_request_context()
+        if context.transport == "stdio":
+            return self._stdio_client_capabilities
+        if context.transport == "streamable-http" and context.session_id:
+            with self._streamable_http_lock:
+                session = self._streamable_http_sessions.get(context.session_id)
+            return session.client_capabilities if session is not None else None
+        return None
+
+    def can_elicit(self) -> bool:
+        """Return whether the current request's client accepts form elicitation.
+
+        True only on stdio or a Streamable HTTP session whose client declared
+        the ``elicitation`` capability on 2025-06-18 or later.
+        """
+        return client_supports_form_elicitation(self._client_capabilities(), get_request_context().protocol_version)
+
+    def elicit(self, message: str, requested_schema: Mapping[str, Any], *, timeout: float | None = None) -> ElicitationResult:
+        """Ask the user for structured input through the client (form mode).
+
+        Call from a tool. *requested_schema* is a flat object of primitive
+        properties. Returns an :class:`ElicitationResult` whose ``action`` is
+        ``accept``, ``decline`` or ``cancel``. Raises
+        :class:`ElicitationUnsupported` when :meth:`can_elicit` is false and
+        :class:`ElicitationError` on timeout or an invalid reply. Never use it
+        for passwords, tokens or other secrets.
+        """
+        try:
+            schema = validate_elicitation_schema(requested_schema)
+        except ValueError as exc:
+            raise ElicitationError(f"invalid requestedSchema: {exc}") from None
+        if not self.can_elicit():
+            raise ElicitationUnsupported("the client did not declare form elicitation support")
+        context = get_request_context()
+        request = elicitation_request(f"umcp-elicit-{uuid4().hex}", message, schema, context.protocol_version)
+        if context.transport == "stdio":
+            reply = self._elicit_stdio(request, context)
+        else:
+            reply = self._elicit_streamable_http(request, context, self.elicitation_timeout_seconds if timeout is None else timeout)
+        return parse_elicitation_response(reply, schema)
+
+    @staticmethod
+    def _cancel_notification(request_id: str, reason: str) -> str:
+        return dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": request_id, "reason": reason}})
+
+    def _elicit_stdio(self, request: dict[str, Any], context: MCPRequestContext) -> dict[str, Any]:
+        # stdio is serial: read the client's messages here until the answer
+        # arrives, handling anything else (ping, cancellation) inline.
+        request_id = request["id"]
+        _stdout_bin.write((dumps(request) + "\n").encode("utf-8"))
+        _stdout_bin.flush()
+        while True:
+            if self.is_request_cancelled():
+                _stdout_bin.write((self._cancel_notification(request_id, "request cancelled") + "\n").encode("utf-8"))
+                _stdout_bin.flush()
+                raise MCPRequestCancelled("Request cancelled")
+            raw = _stdin_bin.readline()
+            if not raw:
+                raise ElicitationError("stdin closed while waiting for the elicitation answer")
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                message = loads(line)
+            except JSONDecodeError:
+                message = None
+            if isinstance(message, dict) and "method" not in message and message.get("id") == request_id:
+                return message
+            response = self.process_request(line, context=MCPRequestContext(transport="stdio", protocol_version=context.protocol_version))
+            if response is not None:
+                _stdout_bin.write((dumps(response) + "\n").encode("utf-8"))
+                _stdout_bin.flush()
+
+    def _push_streamable_http_message(self, session_id: str, payload_text: str) -> bool:
+        now = monotonic()
+        with self._streamable_http_lock:
+            session = self._streamable_http_sessions.get(session_id)
+            if session is None or not session.stream_open:
+                return False
+            event = session.events.append(payload_text, now) if session.events is not None else f"event: message\ndata: {payload_text}\n\n".encode()
+            try:
+                session.queue.put_nowait(event)
+            except Full:
+                self._streamable_http_queue_overflow(session)
+        return True
+
+    def _elicit_streamable_http(self, request: dict[str, Any], context: MCPRequestContext, timeout: float) -> dict[str, Any]:
+        session_id = context.session_id
+        if not session_id:
+            raise ElicitationUnsupported("elicitation needs a Streamable HTTP session")
+        request_id = request["id"]
+        key = (session_id, request_id)
+        waiter: list[Any] = [threading.Event(), None]
+        with self._request_registry_lock:
+            self._elicitation_waiters[key] = waiter
+        try:
+            if not self._push_streamable_http_message(session_id, dumps(request)):
+                raise ElicitationUnsupported("the client has no open SSE stream for server requests")
+            deadline = monotonic() + timeout
+            while not waiter[0].wait(0.05):
+                if self.is_request_cancelled():
+                    self._push_streamable_http_message(session_id, self._cancel_notification(request_id, "request cancelled"))
+                    raise MCPRequestCancelled("Request cancelled")
+                if monotonic() >= deadline:
+                    self._push_streamable_http_message(session_id, self._cancel_notification(request_id, "timed out"))
+                    raise ElicitationError("timed out waiting for the elicitation answer")
+                with self._streamable_http_lock:
+                    if session_id not in self._streamable_http_sessions:
+                        raise ElicitationError("the session ended while waiting for the elicitation answer")
+            return waiter[1]
+        finally:
+            with self._request_registry_lock:
+                self._elicitation_waiters.pop(key, None)
+
+    def _resolve_elicitation(self, session_id: str | None, message: dict[str, Any]) -> bool:
+        request_id = message.get("id")
+        if not session_id or not isinstance(request_id, str):
+            return False
+        with self._request_registry_lock:
+            waiter = self._elicitation_waiters.get((session_id, request_id))
+            if waiter is None or waiter[0].is_set():
+                return False
+            waiter[1] = message
+            waiter[0].set()
+        return True
+
     def is_request_cancelled(self) -> bool:
         return _is_request_cancelled()
 
@@ -1906,7 +2173,7 @@ class MCPServer:
         sanitized = self._sanitize_progress_message(message)
         if sanitized:
             params["message"] = sanitized
-        self._send_notification("notifications/progress", params)
+        self._send_notification("notifications/progress", params, related=True)
 
     def _validate_http_principal(self, principal: MCPPrincipal | None) -> bool:
         return principal is None or isinstance(principal, MCPPrincipal)
@@ -1996,6 +2263,8 @@ class MCPServer:
                 return None
             if method == "initialize":
                 return self.handle_initialize(request_id, params)
+            elif method == "ping":
+                return self.create_response(request_id, {}, None) if "id" in request else None
             elif method == "tools/list":
                 return self.handle_tools_list(request_id, params)
             elif method == "tools/call":
@@ -2031,6 +2300,10 @@ class MCPServer:
             elif method == "notifications/initialized":
                 self.logger.info("Host confirmed toolContract reception with 'notifications/initialized'")
                 return None
+            elif "id" not in request:
+                # Notifications never get a response, even when unknown.
+                self.logger.debug("Ignoring notification %s", method)
+                return None
             else:
                 error = self.create_error(-32601, f"Method not found: {method}")
                 return self.create_response(request_id, None, error)
@@ -2057,11 +2330,16 @@ class MCPServer:
         server_self = self
 
         class _Handler(socketserver.StreamRequestHandler):
+            # Responses are small writes; without TCP_NODELAY each one can
+            # wait ~40 ms for the client's delayed ACK.
+            disable_nagle_algorithm = True
+
             def handle(self) -> None:
                 peer = self.client_address
                 server_self.logger.info("Socket client connected: %s", peer)
                 try:
                     self.connection.settimeout(30.0)
+                    negotiated: str | None = None
                     while True:
                         line = self.rfile.readline()
                         if not line:
@@ -2073,8 +2351,9 @@ class MCPServer:
                         peer_name = f"{peer[0]}:{peer[1]}" if isinstance(peer, tuple) and len(peer) >= 2 else str(peer)
                         response = server_self.process_request(
                             decoded,
-                            context=MCPRequestContext(transport="tcp", peer=peer_name),
+                            context=MCPRequestContext(transport="tcp", peer=peer_name, protocol_version=negotiated),
                         )
+                        negotiated = initialize_result_version(response) or negotiated
                         if response is not None:
                             payload = (dumps(response) + "\n").encode("utf-8")
                             self.wfile.write(payload)
@@ -2113,6 +2392,9 @@ class MCPServer:
         class _Handler(BaseHTTPRequestHandler):
             _HOOK_FAILURE = object()
             protocol_version = "HTTP/1.1"
+            # Headers and body are separate writes; with Nagle's algorithm the
+            # body waits for the client's delayed ACK (~40 ms per request).
+            disable_nagle_algorithm = True
 
             def setup(self) -> None:
                 super().setup()
@@ -2284,7 +2566,7 @@ class MCPServer:
                 self,
                 principal: MCPPrincipal,
                 *,
-                protocol_version: str,
+                protocol_version: str | None,
                 required: bool,
                 origin: str | None,
             ) -> tuple[str, _StreamableHTTPSession] | None | object:
@@ -2304,7 +2586,7 @@ class MCPServer:
                     if session.principal != principal.name:
                         self._empty(403, origin=origin)
                         return self._HOOK_FAILURE
-                    if session.protocol_version != protocol_version:
+                    if protocol_version is not None and session.protocol_version != protocol_version:
                         self._json(protocol_version_error(protocol_version), status=400, origin=origin)
                         return self._HOOK_FAILURE
                     session.last_seen = now
@@ -2316,6 +2598,7 @@ class MCPServer:
                 protocol_version: str,
                 *,
                 origin: str | None,
+                client_capabilities: Any = None,
             ) -> str | object:
                 now = monotonic()
                 with server_self._streamable_http_lock:
@@ -2331,6 +2614,8 @@ class MCPServer:
                         last_seen=now,
                         queue=Queue(maxsize=100),
                         disconnect_event=threading.Event(),
+                        events=server_self._new_sse_event_store(),
+                        client_capabilities=client_capabilities,
                     )
                 server_self.logger.info("Streamable HTTP session %s created for %s", session_id, principal.name)
                 return session_id
@@ -2408,34 +2693,39 @@ class MCPServer:
                     self._empty(406, origin=origin)
                     return
                 version = self.headers.get("MCP-Protocol-Version")
-                if version not in SUPPORTED_PROTOCOL_VERSIONS:
+                if version is not None and version not in SUPPORTED_PROTOCOL_VERSIONS:
                     self._json(protocol_version_error(version), status=400, origin=origin)
                     return
                 principal = self._call_authenticate(method="GET", path=self.path, origin=origin)
                 if principal is self._HOOK_FAILURE:
                     return
                 if principal is None:
-                    self._empty(401, www_authenticate="Bearer", origin=origin)
+                    self._empty(401, www_authenticate=server_self.www_authenticate_challenge(), origin=origin)
                     return
                 validated = self._validated_session(principal, protocol_version=version, required=True, origin=origin)
                 if validated is self._HOOK_FAILURE or validated is None:
                     return
                 session_id, session = validated
+                last_event_id = self.headers.get("Last-Event-ID")
                 with server_self._streamable_http_lock:
                     current = server_self._streamable_http_sessions.get(session_id)
                     if current is not session:
                         self._empty(404, origin=origin)
                         return
+                    opening, resumed = server_self._streamable_http_stream_opening(session, session_id, last_event_id)
                     if session.stream_open:
-                        self._empty(409, origin=origin)
-                        return
-                    while True:
-                        try:
-                            session.queue.get_nowait()
-                        except Empty:
-                            break
-                    session.disconnect_event.clear()
+                        if not resumed:
+                            self._empty(409, origin=origin)
+                            return
+                        # A resuming client has lost its old connection even
+                        # if the server has not noticed yet: replace it.
+                        server_self._disconnect_streamable_http_session(session)
+                    # Each stream owns its queue and stop signal, so a replaced
+                    # stream cannot consume or end its successor.
+                    session.queue = Queue(maxsize=100)
+                    session.disconnect_event = threading.Event()
                     session.stream_open = True
+                    stream_queue, stream_closed = session.queue, session.disconnect_event
 
                 try:
                     self.send_response(200)
@@ -2447,14 +2737,14 @@ class MCPServer:
                         self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
                         self.send_header("Vary", "Origin")
                     self.end_headers()
-                    self.wfile.write(b": connected\n\n")
+                    self.wfile.write(b": connected\n\n" + opening)
                     self.wfile.flush()
-                    while not session.disconnect_event.is_set():
+                    while not stream_closed.is_set():
                         try:
-                            payload = session.queue.get(timeout=server_self.streamable_http_keepalive_seconds)
+                            payload = stream_queue.get(timeout=server_self.streamable_http_keepalive_seconds)
                         except Empty:
                             payload = b": keepalive\n\n"
-                        if session.disconnect_event.is_set():
+                        if stream_closed.is_set():
                             break
                         self.wfile.write(payload)
                         self.wfile.flush()
@@ -2467,7 +2757,7 @@ class MCPServer:
                 finally:
                     self.close_connection = True
                     with server_self._streamable_http_lock:
-                        if server_self._streamable_http_sessions.get(session_id) is session:
+                        if server_self._streamable_http_sessions.get(session_id) is session and session.queue is stream_queue:
                             session.stream_open = False
                             session.last_seen = monotonic()
                     server_self.logger.info("Streamable HTTP event stream %s disconnected", session_id)
@@ -2491,14 +2781,14 @@ class MCPServer:
                         self._send_method_not_allowed(origin=origin)
                     return
                 version = self.headers.get("MCP-Protocol-Version")
-                if version not in SUPPORTED_PROTOCOL_VERSIONS:
+                if version is not None and version not in SUPPORTED_PROTOCOL_VERSIONS:
                     self._json(protocol_version_error(version), status=400, origin=origin)
                     return
                 principal = self._call_authenticate(method="DELETE", path=self.path, origin=origin)
                 if principal is self._HOOK_FAILURE:
                     return
                 if principal is None:
-                    self._empty(401, www_authenticate="Bearer", origin=origin)
+                    self._empty(401, www_authenticate=server_self.www_authenticate_challenge(), origin=origin)
                     return
                 validated = self._validated_session(principal, protocol_version=version, required=True, origin=origin)
                 if validated is self._HOOK_FAILURE or validated is None:
@@ -2543,7 +2833,7 @@ class MCPServer:
                 if principal is self._HOOK_FAILURE:
                     return
                 if principal is None:
-                    self._empty(401, www_authenticate="Bearer", origin=origin)
+                    self._empty(401, www_authenticate=server_self.www_authenticate_challenge(), origin=origin)
                     return
                 try:
                     req = loads(body.decode("utf-8"))
@@ -2562,7 +2852,7 @@ class MCPServer:
                     return
                 rpc_method = req.get("method")
                 version = self.headers.get("MCP-Protocol-Version")
-                if rpc_method != "initialize" and version not in SUPPORTED_PROTOCOL_VERSIONS:
+                if rpc_method != "initialize" and version is not None and version not in SUPPORTED_PROTOCOL_VERSIONS:
                     self._json(protocol_version_error(version), status=400, origin=origin)
                     return
                 if rpc_method == "initialize" and self.headers.get("Mcp-Session-Id"):
@@ -2580,6 +2870,9 @@ class MCPServer:
                         return
                     if validated is not None:
                         session_id, _session = validated
+                        version = _session.protocol_version
+                    elif version is None:
+                        version = HTTP_DEFAULT_PROTOCOL_VERSION
                 is_response = (
                     rpc_method is None
                     and "id" in req
@@ -2587,6 +2880,7 @@ class MCPServer:
                 )
                 is_notification = rpc_method is not None and "id" not in req
                 if is_response:
+                    server_self._resolve_elicitation(session_id, req)
                     self._empty(202, origin=origin)
                     return
                 params = req.get("params") if isinstance(req.get("params"), dict) else {}
@@ -2595,7 +2889,7 @@ class MCPServer:
                 if authorized is self._HOOK_FAILURE:
                     return
                 if not authorized:
-                    self._empty(403, origin=origin)
+                    self._empty(403, www_authenticate=server_self.forbidden_challenge(principal), origin=origin)
                     return
                 if session_id and rpc_method in ("resources/subscribe", "resources/unsubscribe"):
                     req["params"] = dict(params)
@@ -2621,7 +2915,7 @@ class MCPServer:
                     result = response.get("result")
                     negotiated = result.get("protocolVersion") if isinstance(result, dict) else None
                     if negotiated in SUPPORTED_PROTOCOL_VERSIONS:
-                        created = self._create_session(principal, negotiated, origin=origin)
+                        created = self._create_session(principal, negotiated, origin=origin, client_capabilities=params.get("capabilities"))
                         if created is self._HOOK_FAILURE:
                             return
                         extra_headers = (("Mcp-Session-Id", created),)
@@ -2666,6 +2960,7 @@ class MCPServer:
 
         class _Handler(BaseHTTPRequestHandler):
             _HOOK_FAILURE = object()
+            disable_nagle_algorithm = True
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 server_self.logger.debug("HTTP %s - " + format, self.address_string(), *args)
@@ -2790,13 +3085,13 @@ class MCPServer:
                 if principal is self._HOOK_FAILURE:
                     return
                 if principal is None:
-                    self._send_response(401, origin=origin, extra_headers=(("WWW-Authenticate", "Bearer"),))
+                    self._send_response(401, origin=origin, extra_headers=(("WWW-Authenticate", server_self.www_authenticate_challenge()),))
                     return
                 authorized = self._call_authorize(principal, rpc_method=None, tool_name=None, origin=origin)
                 if authorized is self._HOOK_FAILURE:
                     return
                 if not authorized:
-                    self._empty(403, origin=origin)
+                    self._empty(403, www_authenticate=server_self.forbidden_challenge(principal), origin=origin)
                     return
 
                 session_id = str(uuid4())
@@ -2839,6 +3134,7 @@ class MCPServer:
                 finally:
                     with server_self._sse_lock:
                         server_self._sse_sessions.pop(session_id, None)
+                        server_self._sse_session_versions.pop(session_id, None)
                     server_self._resource_session_subscriptions.pop(session_id, None)
                     server_self.logger.info("SSE: session %s closed", session_id)
 
@@ -2879,7 +3175,7 @@ class MCPServer:
                 if principal is self._HOOK_FAILURE:
                     return
                 if principal is None:
-                    self._send_response(401, origin=origin, extra_headers=(("WWW-Authenticate", "Bearer"),))
+                    self._send_response(401, origin=origin, extra_headers=(("WWW-Authenticate", server_self.www_authenticate_challenge()),))
                     return
                 with server_self._sse_lock:
                     session = server_self._sse_sessions.get(session_id) if session_id else None
@@ -2916,13 +3212,16 @@ class MCPServer:
                 if authorized is self._HOOK_FAILURE:
                     return
                 if not authorized:
-                    self._empty(403, origin=origin)
+                    self._empty(403, www_authenticate=server_self.forbidden_challenge(principal), origin=origin)
                     return
                 if isinstance(request_obj, dict) and request_obj.get("method") in ("resources/subscribe", "resources/unsubscribe"):
                     request_obj["params"] = dict(params)
                     request_obj["params"]["_session_id"] = session_id
                     request_data = dumps(request_obj)
-                response = server_self.process_request(request_data, context=MCPRequestContext(transport="sse", request_id=request_obj.get("id") if isinstance(request_obj, dict) else None, session_id=session_id, principal=principal.name if principal else None, peer=self.client_address[0] if self.client_address else None, headers=self._headers_lower()))
+                response = server_self.process_request(request_data, context=MCPRequestContext(transport="sse", request_id=request_obj.get("id") if isinstance(request_obj, dict) else None, protocol_version=server_self._sse_session_versions.get(session_id), session_id=session_id, principal=principal.name if principal else None, peer=self.client_address[0] if self.client_address else None, headers=self._headers_lower()))
+                negotiated = initialize_result_version(response)
+                if negotiated:
+                    server_self._sse_session_versions[session_id] = negotiated
                 with server_self._sse_lock:
                     current_session = server_self._sse_sessions.get(session_id)
                     if current_session is not session:
@@ -3042,6 +3341,7 @@ class MCPServer:
         else:
             # Continuously read from stdin line by line via the binary buffer.
             self.logger.info("MCP Server started. Waiting for JSON-RPC 2.0 messages...")
+            negotiated: str | None = None
             try:
                 while True:
                     raw = _stdin_bin.readline()
@@ -3051,7 +3351,8 @@ class MCPServer:
                     if not line:
                         continue
                     self.logger.info("REQUEST: %s", line)
-                    response = self.process_request(line, context=MCPRequestContext(transport="stdio"))
+                    response = self.process_request(line, context=MCPRequestContext(transport="stdio", protocol_version=negotiated))
+                    negotiated = initialize_result_version(response) or negotiated
                     if response is not None:
                         payload = (dumps(response) + "\n").encode("utf-8")
                         _stdout_bin.write(payload)

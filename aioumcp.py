@@ -51,12 +51,14 @@ from asyncio import (
     StreamReader,
     StreamWriter,
     current_task,
-    get_event_loop,
+    get_running_loop,
     run,
+    shield,
     sleep,
     start_server,
     wait_for,
 )
+from asyncio import TimeoutError as WaitTimeout  # builtin TimeoutError only from 3.11
 from base64 import b64encode, urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Mapping
 from contextvars import copy_context
@@ -66,10 +68,8 @@ from inspect import (
     Parameter,
     Signature,
     getdoc,
-    getmembers,
     isawaitable,
     iscoroutinefunction,
-    ismethod,
     signature,
 )
 from json import JSONDecodeError, dumps
@@ -86,30 +86,44 @@ from urllib.parse import parse_qs
 from uuid import uuid4
 
 from umcp_shared import (
+    HTTP_DEFAULT_PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
+    WRAP_RESULT_KEY,
     MCPCancellationState,
     MCPHTTPResponse,
     MCPPrincipal,
     MCPRequestCancelled,
     MCPRequestContext,
     MCPRequestRuntime,
+    MCPToolResult,
+    SSEEventStore,
+    add_display_metadata,
+    advertised_tool,
     content_type_is_json,
+    current_protocol_version,
     exact_or_fallback,
     get_request_context,
     get_request_runtime,
     has_ambiguous_singleton_values,
     has_singleton_header_violations,
     http_status_line,
+    initialize_result_version,
     is_jsonrpc_object,
+    is_recommended_tool_name,
     is_valid_jsonrpc_id,
     is_valid_jsonrpc_response,
     media_accepts_event_stream,
     media_accepts_json,
+    object_output_schema,
     origin_is_allowed,
+    prefixed_methods,
+    protocol_version_at_least,
     protocol_version_error,
+    related_message_route,
     request_target_path,
     reset_request_context,
     reset_request_runtime,
+    server_implementation,
     set_request_context,
     set_request_runtime,
     validate_http_response,
@@ -122,6 +136,18 @@ from umcp_shared import (
 )
 from umcp_shared import (
     raise_if_cancelled as _raise_if_cancelled,
+)
+
+# Public helpers for building tool results, re-exported for ``from umcp import ...``.
+from umcp_shared import resource_link, text_content  # noqa: E402,F401  # isort: skip
+from umcp_shared import (  # noqa: E402,F401  # isort: skip
+    ElicitationError,
+    ElicitationResult,
+    ElicitationUnsupported,
+    client_supports_form_elicitation,
+    elicitation_request,
+    parse_elicitation_response,
+    validate_elicitation_schema,
 )
 
 
@@ -163,10 +189,20 @@ class _AsyncStreamableHTTPSession:
     disconnect_event: Event
     queue: Queue[bytes]
     writer: StreamWriter | None = None
+    events: SSEEventStore | None = None
+    client_capabilities: Any = None
 
 
 class AsyncMCPServer:
     """Async MCP server implementation using JSON-RPC 2.0 protocol with asyncio."""
+
+    # Advertised ``serverInfo`` fields; see ``server_implementation``.
+    server_name: str | None = None
+    server_version: str | None = None
+    server_title: str | None = None
+    server_description: str | None = None
+    server_website_url: str | None = None
+    server_icons: list[dict[str, Any]] | None = None
 
     def __init__(self):
         # Get the directory where the script is located
@@ -190,15 +226,28 @@ class AsyncMCPServer:
         self._request_registry_lock = Lock()
         self._active_requests_by_id: dict[str | int, dict[str, Any]] = {}
         self._active_requests_by_progress_token: dict[str | int, set[str | int]] = {}
+        # Elicitation: capabilities from the stdio client's ``initialize``,
+        # waiters for HTTP replies keyed by (session id, request id) and the
+        # one in-flight stdin read shared by the stdio loop and elicit().
+        self._stdio_client_capabilities: Any = None
+        self._elicitation_waiters: dict[tuple[str, str], Any] = {}
+        self._stdio_read_pending: Any = None
         # SSE session map -- populated by run_sse_async; declared here so
         # notification helpers can introspect it from any context.
         # session_id -> (writer, disconnect_event, write_lock, principal name)
         self._sse_sessions: dict[str, tuple[StreamWriter, Event, Lock, str]] = {}
+        self._sse_session_versions: dict[str, str] = {}
         self._streamable_http_sessions: dict[str, _AsyncStreamableHTTPSession] = {}
         self.streamable_http_session_ttl_seconds = 30 * 60
         self.streamable_http_keepalive_seconds = 15.0
         self.streamable_http_request_timeout_seconds = 30.0
         self.streamable_http_max_sessions = 1024
+        # Stream resumption: GET-stream events kept per session for replay
+        # after Last-Event-ID. Set max_events to 0 to disable resumption.
+        self.streamable_http_event_store_max_events = 256
+        self.streamable_http_event_store_max_bytes = 64 * 1024
+        self.streamable_http_event_ttl_seconds = 300.0
+        self.streamable_http_retry_ms: int | None = None
         self.streamable_http_max_requests_per_connection = 1000
         self._streamable_http_active = False
 
@@ -242,10 +291,7 @@ class AsyncMCPServer:
             capabilities["completions"] = {}
         return {
             "protocolVersion": SUPPORTED_PROTOCOL_VERSIONS[0],
-            "serverInfo": {
-                "name": self.__class__.__name__,
-                "version": "0.3.2"
-            },
+            "serverInfo": server_implementation(self),
             "capabilities": capabilities,
             "instructions": self.get_instructions()
         }
@@ -319,9 +365,7 @@ class AsyncMCPServer:
     def discover_tools(self) -> dict[str, Any]:
         """Discover tools via naming convention and runtime registration."""
         tools_by_name: dict[str, dict[str, Any]] = {}
-        for name, method in getmembers(self, predicate=ismethod):
-            if not name.startswith('tool_'):
-                continue
+        for name, method in prefixed_methods(self, 'tool_'):
             tool_name = name[5:]
             sig = signature(method)
             doc = getdoc(method) or f"Execute {tool_name} tool"
@@ -351,13 +395,18 @@ class AsyncMCPServer:
         input_schema: dict[str, Any] | None = None,
         output_schema: dict[str, Any] | None = None,
         annotations: dict[str, Any] | None = None,
+        title: str | None = None,
+        icons: list[dict[str, Any]] | None = None,
     ) -> None:
+        if not is_recommended_tool_name(name):
+            self.logger.warning("Tool name %r does not follow MCP naming guidance (1-128 of A-Z a-z 0-9 _ - .)", name)
         meta: dict[str, Any] = {
             "name": name,
             "description": description or (getdoc(callable_) or f"Execute {name} tool"),
             "inputSchema": dict(input_schema) if input_schema else self._extract_parameters_from_signature(signature(callable_), callable_) or self._empty_object_schema(),
         }
-        inferred_output_schema = output_schema if output_schema is not None else self._tool_output_schema(callable_)
+        add_display_metadata(meta, title=title, icons=icons)
+        inferred_output_schema = object_output_schema(output_schema) if output_schema is not None else self._tool_output_schema(callable_)
         if inferred_output_schema is not None:
             meta["outputSchema"] = dict(inferred_output_schema)
         tool_annotations = annotations if annotations is not None else self._infer_tool_annotations(name, callable_)
@@ -436,9 +485,7 @@ class AsyncMCPServer:
     def discover_prompts(self) -> dict[str, Any]:
         """Discover prompts via naming convention and runtime registration."""
         prompts_by_name: dict[str, dict[str, Any]] = {}
-        for name, method in getmembers(self, predicate=ismethod):
-            if not name.startswith('prompt_'):
-                continue
+        for name, method in prefixed_methods(self, 'prompt_'):
             prompt_name = name[7:]
             sig = signature(method)
             doc = getdoc(method) or f"Prompt template {prompt_name}"
@@ -462,6 +509,8 @@ class AsyncMCPServer:
         description: str | None = None,
         input_schema: dict[str, Any] | None = None,
         categories: list[str] | tuple[str, ...] | None = None,
+        title: str | None = None,
+        icons: list[dict[str, Any]] | None = None,
     ) -> None:
         doc = description or (getdoc(callable_) or f"Prompt template {name}")
         meta: dict[str, Any] = {
@@ -470,6 +519,7 @@ class AsyncMCPServer:
             "inputSchema": dict(input_schema) if input_schema else self._extract_parameters_from_signature(signature(callable_), callable_) or self._empty_object_schema(),
             "categories": list(categories) if categories is not None else self._extract_prompt_categories(doc),
         }
+        add_display_metadata(meta, title=title, icons=icons)
         self._dynamic_prompts[name] = (meta, callable_)
 
     async def register_prompt_and_notify(self, name: str, callable_: Any, **kwargs: Any) -> None:
@@ -693,7 +743,7 @@ class AsyncMCPServer:
         elif hasattr(self, method_name):
             method = getattr(self, method_name)
         else:
-            error = self.create_error(-32601, f"Prompt not found: {prompt_name}")
+            error = self.create_error(-32602, f"Unknown prompt: {prompt_name}")
             return self.create_response(request_id, None, error)
 
         sig = signature(method)
@@ -740,7 +790,7 @@ class AsyncMCPServer:
                 ret = await method(**kwargs)
             else:
                 ctx = copy_context()
-                ret = await get_event_loop().run_in_executor(None, lambda: ctx.run(method, **kwargs))
+                ret = await get_running_loop().run_in_executor(None, lambda: ctx.run(method, **kwargs))
         except (MCPRequestCancelled, CancelledError):
             raise
         except Exception as e:  # noqa: BLE001
@@ -882,15 +932,17 @@ class AsyncMCPServer:
     def _tool_output_schema(self, method: Any) -> dict[str, Any] | None:
         explicit = getattr(method, "_mcp_output_schema", None)
         if explicit is not None:
-            return dict(explicit)
+            return object_output_schema(explicit)
         try:
             type_hints = get_type_hints(method)
         except (NameError, AttributeError, TypeError):
             type_hints = {}
         return_type = type_hints.get("return", signature(method).return_annotation)
-        if return_type in (Parameter.empty, Signature.empty, Any):
+        if return_type in (Parameter.empty, Signature.empty, Any, MCPToolResult):
+            # An explicit MCPToolResult carries its own content; declare an
+            # outputSchema with the _mcp_output_schema attribute instead.
             return None
-        return self._type_to_json_schema(return_type)
+        return object_output_schema(self._type_to_json_schema(return_type))
 
     def _type_to_json_schema(self, param_type: Any) -> dict[str, Any]:
         """Convert Python type annotation to JSON schema property."""
@@ -1073,17 +1125,38 @@ class AsyncMCPServer:
                     self._validate_schema_subset(item, additional, f"{path}.{key}")
             return
 
+    def _tool_call_failure(self, request_id: str | int | None, code: int, message: str) -> dict[str, Any]:
+        """Report a tool argument or execution failure.
+
+        From MCP 2025-11-25 these are tool results with ``isError`` so the
+        model can correct itself; older revisions get a JSON-RPC error.
+        """
+        if protocol_version_at_least(current_protocol_version(), "2025-11-25"):
+            result = {"content": [{"type": "text", "text": message}], "isError": True}
+            return self.create_response(request_id, result, None)
+        return self.create_response(request_id, None, self.create_error(code, message))
+
     def _format_tool_result(self, method: Any, content: Any, output_schema: dict[str, Any] | None = None) -> dict[str, Any]:
         output_schema = dict(output_schema) if output_schema is not None else self._tool_output_schema(method)
+        if isinstance(content, MCPToolResult):
+            if output_schema is not None and not content.is_error:
+                if not content.has_structured_content:
+                    raise ValueError("outputSchema requires structured_content")
+                self._validate_schema_subset(content.structured_content, output_schema)
+            return content.to_result(current_protocol_version())
         structured = self._normalise_structured_tool_value(content)
+        wrap = output_schema is not None and bool(output_schema.get(WRAP_RESULT_KEY))
+        if wrap:
+            structured = {"result": structured if structured is not _STRUCTURED_UNSET else content}
         if output_schema is not None:
             candidate = structured if structured is not _STRUCTURED_UNSET else content
             self._validate_schema_subset(candidate, output_schema)
         if isinstance(content, str):
             stringified_content = content
         else:
+            text_value = structured["result"] if wrap else structured
             try:
-                stringified_content = dumps(structured if structured is not _STRUCTURED_UNSET else content, ensure_ascii=False)
+                stringified_content = dumps(text_value if text_value is not _STRUCTURED_UNSET else content, ensure_ascii=False)
             except TypeError:
                 stringified_content = str(content)
         result = {
@@ -1092,7 +1165,7 @@ class AsyncMCPServer:
                 "text": stringified_content
             }]
         }
-        if structured is not _STRUCTURED_UNSET and (isinstance(structured, dict) or (output_schema is not None and not isinstance(content, str))):
+        if isinstance(structured, dict):
             result["structuredContent"] = structured
         return result
 
@@ -1211,19 +1284,15 @@ class AsyncMCPServer:
 
     def _iter_resource_methods(self) -> list[tuple[str, Any]]:
         out: list[tuple[str, Any]] = []
-        for member_name, method in getmembers(self, predicate=ismethod):
+        for member_name, method in prefixed_methods(self, "resource_"):
             if member_name.startswith("resource_template_"):
-                continue
-            if not member_name.startswith("resource_"):
                 continue
             out.append((member_name[len("resource_"):], method))
         return out
 
     def _iter_resource_template_methods(self) -> list[tuple[str, Any, list[str]]]:
         out: list[tuple[str, Any, list[str]]] = []
-        for member_name, method in getmembers(self, predicate=ismethod):
-            if not member_name.startswith("resource_template_"):
-                continue
+        for member_name, method in prefixed_methods(self, "resource_template_"):
             sig = signature(method)
             params = [
                 p.name for p in sig.parameters.values()
@@ -1261,6 +1330,7 @@ class AsyncMCPServer:
         mime_type: str | None = None,
         size: int | None = None,
         annotations: dict[str, Any] | None = None,
+        icons: list[dict[str, Any]] | None = None,
     ) -> None:
         meta: dict[str, Any] = {"uri": uri, "name": name or uri}
         if title:
@@ -1273,6 +1343,7 @@ class AsyncMCPServer:
             meta["size"] = size
         if annotations:
             meta["annotations"] = dict(annotations)
+        add_display_metadata(meta, icons=icons)
         self._dynamic_resources[uri] = (meta, callable_)
 
     def register_resource_template(
@@ -1285,6 +1356,7 @@ class AsyncMCPServer:
         description: str | None = None,
         mime_type: str | None = None,
         annotations: dict[str, Any] | None = None,
+        icons: list[dict[str, Any]] | None = None,
     ) -> None:
         meta: dict[str, Any] = {"uriTemplate": uri_template, "name": name or uri_template}
         if title:
@@ -1295,6 +1367,7 @@ class AsyncMCPServer:
             meta["mimeType"] = mime_type
         if annotations:
             meta["annotations"] = dict(annotations)
+        add_display_metadata(meta, icons=icons)
         self._dynamic_resource_templates.append((meta, callable_))
 
     def _normalise_resource_content(
@@ -1529,6 +1602,7 @@ class AsyncMCPServer:
             session = self._streamable_http_sessions.pop(session_id)
             self._disconnect_streamable_http_session(session)
             self._resource_session_subscriptions.pop(session_id, None)
+            self._fail_elicitations(session_id)
             self.logger.info("Streamable HTTP session %s expired", session_id)
 
     async def _send_notification_async(
@@ -1536,6 +1610,8 @@ class AsyncMCPServer:
         method: str,
         params: dict[str, Any] | None = None,
         session_ids: set[str] | None = None,
+        *,
+        related: bool = False,
     ) -> None:
         """Emit a JSON-RPC notification on the active transport.
 
@@ -1547,6 +1623,18 @@ class AsyncMCPServer:
         if params is not None:
             notification["params"] = params
         payload_text = dumps(notification)
+        if related:
+            # Progress and request log messages belong to the request that
+            # caused them, never to other sessions.
+            route, target = related_message_route(method)
+            if route == "sink":
+                target(payload_text)  # type: ignore[operator]
+                return
+            if route == "drop":
+                self.logger.debug("Dropping %s: the HTTP request has no session or response stream", method)
+                return
+            if route == "sessions":
+                session_ids = target  # type: ignore[assignment]
 
         sse_blob = f"event: message\ndata: {payload_text}\n\n".encode()
         delivered_to_http = False
@@ -1564,21 +1652,21 @@ class AsyncMCPServer:
                     self.logger.debug("Dropping notification for stale SSE session %s", sid)
 
         if self._streamable_http_active:
-            self._expire_streamable_http_sessions(monotonic())
+            now = monotonic()
+            self._expire_streamable_http_sessions(now)
             target_items = list(self._streamable_http_sessions.items())
             if session_ids is not None:
                 target_items = [item for item in target_items if item[0] in session_ids]
-            for sid, session in target_items:
+            # No awaits here: a reconnecting GET sees each event exactly once,
+            # in its replay or on its queue.
+            for _sid, session in target_items:
+                event = session.events.append(payload_text, now) if session.events is not None else sse_blob
                 if session.writer is None:
                     continue
                 try:
-                    session.queue.put_nowait(sse_blob)
-                    delivered_to_http = True
+                    session.queue.put_nowait(event)
                 except QueueFull:
-                    self.logger.warning(
-                        "Dropping Streamable HTTP notification because session %s queue is full",
-                        sid,
-                    )
+                    self._streamable_http_queue_overflow(session)
             return
 
         if delivered_to_http:
@@ -1589,6 +1677,48 @@ class AsyncMCPServer:
             _stdout_bin.flush()
         except Exception:  # noqa: BLE001
             self.logger.exception("Failed to emit notification %s", method)
+
+    def _new_sse_event_store(self) -> SSEEventStore | None:
+        if self.streamable_http_event_store_max_events <= 0:
+            return None
+        return SSEEventStore(
+            max_events=self.streamable_http_event_store_max_events,
+            max_bytes=self.streamable_http_event_store_max_bytes,
+            ttl_seconds=self.streamable_http_event_ttl_seconds,
+        )
+
+    def _streamable_http_queue_overflow(self, session: Any) -> None:
+        if session.events is not None:
+            # The event is stored: end the live stream so the client resumes
+            # with Last-Event-ID instead of silently missing it.
+            self.logger.warning("Streamable HTTP stream is too slow; closing it so the client can resume")
+            self._disconnect_streamable_http_session(session)
+        else:
+            self.logger.warning("Dropping Streamable HTTP notification because a session queue is full")
+
+    def _streamable_http_stream_opening(self, session: Any, session_id: str, last_event_id: str | None) -> tuple[bytes, bool]:
+        """Return the replay and priming bytes for a new GET stream, and whether it resumes one.
+
+        The caller must not await between this and installing the new stream's
+        queue, so no event can fall between the replay and the queue.
+        """
+        events = session.events
+        if events is None:
+            return b"", False
+        parts: list[bytes] = []
+        resumed = False
+        if last_event_id:
+            replay = events.replay_after(last_event_id, monotonic())
+            if replay is None:
+                self.logger.info("Streamable HTTP session %s sent an unknown Last-Event-ID; not replaying", session_id)
+            else:
+                parts, lost = replay
+                resumed = True
+                if lost:
+                    self.logger.warning("Streamable HTTP session %s resumed after events expired or overflowed", session_id)
+        if protocol_version_at_least(session.protocol_version, "2025-11-25"):
+            parts.append(events.priming_event(self.streamable_http_retry_ms))
+        return b"".join(parts), resumed
 
     async def notify_tool_list_changed(self) -> None:
         """Tell connected clients the tool list has changed."""
@@ -1652,7 +1782,7 @@ class AsyncMCPServer:
         params: dict[str, Any] = {"level": level, "data": self._sanitize_log_data(data) if sanitize else data}
         if logger:
             params["logger"] = logger
-        await self._send_notification_async("notifications/message", params)
+        await self._send_notification_async("notifications/message", params, related=True)
 
     async def log_message(self, level: str, data: Any, *, logger: str | None = None, sanitize: bool = True) -> None:
         await self.notify_log_message(level, data, logger=logger, sanitize=sanitize)
@@ -1661,6 +1791,8 @@ class AsyncMCPServer:
 
     def handle_initialize(self, request_id: str | int | None, params: dict[str, Any]) -> dict[str, Any]:
         """Handle initialize request."""
+        if get_request_context().transport == "stdio":
+            self._stdio_client_capabilities = params.get("capabilities")
         config = self.get_config()
         config["protocolVersion"] = exact_or_fallback(
             params.get("protocolVersion"), SUPPORTED_PROTOCOL_VERSIONS[0]
@@ -1672,7 +1804,7 @@ class AsyncMCPServer:
         try:
             result = self._page_list(
                 label="tools",
-                items=self.discover_tools()["tools"],
+                items=[advertised_tool(tool) for tool in self.discover_tools()["tools"]],
                 result_key="tools",
                 identity_keys=("name",),
                 params=params,
@@ -1704,7 +1836,7 @@ class AsyncMCPServer:
         else:
             method = getattr(self, method_name, None)
         if not method or not callable(method):
-            error = self.create_error(-32601, f"Tool not found: {tool_name}")
+            error = self.create_error(-32602, f"Unknown tool: {tool_name}")
             return self.create_response(request_id, None, error)
 
         sig = signature(method)
@@ -1720,10 +1852,9 @@ class AsyncMCPServer:
             if key not in allowed_params
         )
         if unknown_params:
-            error = self.create_error(
-                -32602, "Unrecognized parameter(s): " + ", ".join(unknown_params)
+            return self._tool_call_failure(
+                request_id, -32602, "Unrecognized parameter(s): " + ", ".join(unknown_params)
             )
-            return self.create_response(request_id, None, error)
 
         try:
             type_hints = get_type_hints(method)
@@ -1737,7 +1868,7 @@ class AsyncMCPServer:
                     content = await method()
                 else:
                     ctx = copy_context()
-                    content = await get_event_loop().run_in_executor(None, lambda: ctx.run(method))
+                    content = await get_running_loop().run_in_executor(None, lambda: ctx.run(method))
             else:
                 kwargs = {}
                 for param_name, param in sig.parameters.items():
@@ -1759,11 +1890,11 @@ class AsyncMCPServer:
                     content = await method(**kwargs)
                 else:
                     ctx = copy_context()
-                    content = await get_event_loop().run_in_executor(
+                    content = await get_running_loop().run_in_executor(
                         None, lambda: ctx.run(method, **kwargs)
                     )
         except ValueError as e:
-            return self.create_response(request_id, None, self.create_error(-32602, str(e)))
+            return self._tool_call_failure(request_id, -32602, str(e))
         except (MCPRequestCancelled, CancelledError):
             raise
         except Exception as e:
@@ -1773,8 +1904,7 @@ class AsyncMCPServer:
                 "Tool execution failed",
                 f"Tool execution error for {tool_name}: {type(e).__name__}: {str(e)}",
             )
-            error = self.create_error(-32603, message)
-            return self.create_response(request_id, None, error)
+            return self._tool_call_failure(request_id, -32603, message)
 
         self.logger.info("TOOL SUCCESS: %s returned type: %s", tool_name, type(content).__name__)
 
@@ -1838,6 +1968,18 @@ class AsyncMCPServer:
 
     def handle_http_request(self, *, method: str, path: str, headers: Mapping[str, str], body: bytes, peer: str | None) -> MCPHTTPResponse | None:
         return None
+
+    def www_authenticate_challenge(self) -> str:
+        """Return the ``WWW-Authenticate`` value sent with HTTP 401 responses."""
+        return "Bearer"
+
+    def forbidden_challenge(self, principal: MCPPrincipal | None) -> str | None:
+        """Return an optional ``WWW-Authenticate`` value for HTTP 403 responses."""
+        return None
+
+    def _forbidden_headers(self, principal: MCPPrincipal | None) -> tuple[tuple[str, str], ...]:
+        challenge = self.forbidden_challenge(principal)
+        return (("WWW-Authenticate", challenge),) if challenge else ()
 
     # Back-compat aliases.
     def authenticate(self, headers: Mapping[str, str], peer: Any) -> MCPPrincipal | None:
@@ -1922,9 +2064,11 @@ class AsyncMCPServer:
         text = str(message).replace("\x00", "")
         return text[:4096]
 
-    async def _register_request_cancellation(self, request_id: str | int | None, progress_token: str | int | None) -> tuple[MCPCancellationState, dict[str, Any]]:
+    async def _register_request_cancellation(
+        self, request_id: str | int | None, progress_token: str | int | None, *, cancel_task: bool = True
+    ) -> tuple[MCPCancellationState, dict[str, Any]]:
         state = MCPCancellationState()
-        entry = {"state": state, "task": current_task(), "progress_token": progress_token}
+        entry = {"state": state, "task": current_task() if cancel_task else None, "progress_token": progress_token}
         async with self._request_registry_lock:
             if request_id is not None:
                 self._active_requests_by_id[request_id] = entry
@@ -1965,6 +2109,147 @@ class AsyncMCPServer:
     def get_progress_token(self) -> str | int | None:
         return _get_progress_token()
 
+    # ==== Elicitation (server -> client requests) ====
+
+    #: Seconds to wait for the user's answer over Streamable HTTP.
+    elicitation_timeout_seconds: float = 300.0
+
+    def _client_capabilities(self) -> Any:
+        context = get_request_context()
+        if context.transport == "stdio":
+            return self._stdio_client_capabilities
+        if context.transport == "streamable-http" and context.session_id:
+            session = self._streamable_http_sessions.get(context.session_id)
+            return session.client_capabilities if session is not None else None
+        return None
+
+    def can_elicit(self) -> bool:
+        """Return whether the current request's client accepts form elicitation.
+
+        True only on stdio or a Streamable HTTP session whose client declared
+        the ``elicitation`` capability on 2025-06-18 or later.
+        """
+        return client_supports_form_elicitation(self._client_capabilities(), get_request_context().protocol_version)
+
+    async def elicit(self, message: str, requested_schema: Mapping[str, Any], *, timeout: float | None = None) -> ElicitationResult:
+        """Ask the user for structured input through the client (form mode).
+
+        Await from a tool. *requested_schema* is a flat object of primitive
+        properties. Returns an :class:`ElicitationResult` whose ``action`` is
+        ``accept``, ``decline`` or ``cancel``. Raises
+        :class:`ElicitationUnsupported` when :meth:`can_elicit` is false and
+        :class:`ElicitationError` on timeout or an invalid reply. Never use it
+        for passwords, tokens or other secrets.
+        """
+        try:
+            schema = validate_elicitation_schema(requested_schema)
+        except ValueError as exc:
+            raise ElicitationError(f"invalid requestedSchema: {exc}") from None
+        if not self.can_elicit():
+            raise ElicitationUnsupported("the client did not declare form elicitation support")
+        context = get_request_context()
+        request = elicitation_request(f"umcp-elicit-{uuid4().hex}", message, schema, context.protocol_version)
+        if context.transport == "stdio":
+            reply = await self._elicit_stdio(request, context)
+        else:
+            reply = await self._elicit_streamable_http(request, context, self.elicitation_timeout_seconds if timeout is None else timeout)
+        return parse_elicitation_response(reply, schema)
+
+    @staticmethod
+    def _cancel_notification(request_id: str, reason: str) -> str:
+        return dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": request_id, "reason": reason}})
+
+    async def _read_stdio_line(self) -> bytes:
+        # One shared, shielded read: a cancelled waiter never drops a line.
+        pending = self._stdio_read_pending
+        if pending is None:
+            pending = self._stdio_read_pending = get_running_loop().run_in_executor(None, _stdin_bin.readline)
+        raw = await shield(pending)
+        if self._stdio_read_pending is pending:
+            self._stdio_read_pending = None
+        return raw
+
+    @staticmethod
+    def _write_stdout_text(text: str) -> None:
+        _stdout_bin.write((text + "\n").encode("utf-8"))
+        _stdout_bin.flush()
+
+    async def _elicit_stdio(self, request: dict[str, Any], context: MCPRequestContext) -> dict[str, Any]:
+        # stdio is serial: read the client's messages here until the answer
+        # arrives, handling anything else (ping, cancellation) inline.
+        request_id = request["id"]
+        self._write_stdout_text(dumps(request))
+        try:
+            while True:
+                raw = await self._read_stdio_line()
+                if not raw:
+                    raise ElicitationError("stdin closed while waiting for the elicitation answer")
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    message = _json_loads(line)
+                except JSONDecodeError:
+                    message = None
+                if isinstance(message, dict) and "method" not in message and message.get("id") == request_id:
+                    return message
+                response = await self.process_request_async(line, context=MCPRequestContext(transport="stdio", protocol_version=context.protocol_version))
+                if response is not None:
+                    self._write_stdout_text(dumps(response))
+                if self.is_request_cancelled():
+                    raise MCPRequestCancelled("Request cancelled")
+        except (MCPRequestCancelled, CancelledError):
+            self._write_stdout_text(self._cancel_notification(request_id, "request cancelled"))
+            raise
+
+    def _push_streamable_http_message(self, session_id: str, payload_text: str) -> bool:
+        session = self._streamable_http_sessions.get(session_id)
+        if session is None or session.writer is None:
+            return False
+        event = session.events.append(payload_text, monotonic()) if session.events is not None else f"event: message\ndata: {payload_text}\n\n".encode()
+        try:
+            session.queue.put_nowait(event)
+        except QueueFull:
+            self._streamable_http_queue_overflow(session)
+        return True
+
+    async def _elicit_streamable_http(self, request: dict[str, Any], context: MCPRequestContext, timeout: float) -> dict[str, Any]:
+        session_id = context.session_id
+        if not session_id:
+            raise ElicitationUnsupported("elicitation needs a Streamable HTTP session")
+        request_id = request["id"]
+        key = (session_id, request_id)
+        future = get_running_loop().create_future()
+        self._elicitation_waiters[key] = future
+        try:
+            if not self._push_streamable_http_message(session_id, dumps(request)):
+                raise ElicitationUnsupported("the client has no open SSE stream for server requests")
+            try:
+                return await wait_for(future, timeout)
+            except WaitTimeout:
+                self._push_streamable_http_message(session_id, self._cancel_notification(request_id, "timed out"))
+                raise ElicitationError("timed out waiting for the elicitation answer") from None
+            except CancelledError:
+                self._push_streamable_http_message(session_id, self._cancel_notification(request_id, "request cancelled"))
+                raise
+        finally:
+            self._elicitation_waiters.pop(key, None)
+
+    def _fail_elicitations(self, session_id: str) -> None:
+        for (owner, _request_id), future in list(self._elicitation_waiters.items()):
+            if owner == session_id and not future.done():
+                future.set_exception(ElicitationError("the session ended while waiting for the elicitation answer"))
+
+    def _resolve_elicitation(self, session_id: str | None, message: dict[str, Any]) -> bool:
+        request_id = message.get("id")
+        if not session_id or not isinstance(request_id, str):
+            return False
+        future = self._elicitation_waiters.get((session_id, request_id))
+        if future is None or future.done():
+            return False
+        future.set_result(message)
+        return True
+
     def is_request_cancelled(self) -> bool:
         return _is_request_cancelled()
 
@@ -1985,7 +2270,7 @@ class AsyncMCPServer:
         sanitized = self._sanitize_progress_message(message)
         if sanitized:
             params["message"] = sanitized
-        await self._send_notification_async("notifications/progress", params)
+        await self._send_notification_async("notifications/progress", params, related=True)
 
     def _validate_http_principal(self, principal: MCPPrincipal | None) -> bool:
         return principal is None or isinstance(principal, MCPPrincipal)
@@ -2067,7 +2352,11 @@ class AsyncMCPServer:
         cancellation_state = None
         registry_entry = None
         if request_id is not None:
-            cancellation_state, registry_entry = await self._register_request_cancellation(request_id, progress_token)
+            # stdio runs requests in the reader's own task: cancel by flag only
+            # (seen by elicit()), never by cancelling the shared task.
+            cancellation_state, registry_entry = await self._register_request_cancellation(
+                request_id, progress_token, cancel_task=context.transport != "stdio"
+            )
         runtime_token = set_request_runtime(MCPRequestRuntime(progress_token=progress_token, cancellation=cancellation_state, progress_callback=self.notify_progress))
         token = set_request_context(context)
         try:
@@ -2082,6 +2371,8 @@ class AsyncMCPServer:
                 return None
             if method == "initialize":
                 return self.handle_initialize(request_id, params)
+            elif method == "ping":
+                return self.create_response(request_id, {}, None) if "id" in request else None
             elif method == "tools/list":
                 return self.handle_tools_list(request_id, params)
             elif method == "tools/call":
@@ -2117,6 +2408,10 @@ class AsyncMCPServer:
             elif method == "notifications/initialized":
                 self.logger.info("Host confirmed toolContract reception with 'notifications/initialized'")
                 return None
+            elif "id" not in request:
+                # Notifications never get a response, even when unknown.
+                self.logger.debug("Ignoring notification %s", method)
+                return None
             else:
                 error = self.create_error(-32601, f"Method not found: {method}")
                 return self.create_response(request_id, None, error)
@@ -2140,6 +2435,7 @@ class AsyncMCPServer:
         """Handle a single TCP client connection with newline-delimited JSON-RPC."""
         peer = writer.get_extra_info("peername")
         self.logger.info("Socket client connected: %s", peer)
+        negotiated: str | None = None
         try:
             while True:
                 line = await reader.readline()
@@ -2154,8 +2450,9 @@ class AsyncMCPServer:
                 peer_name = f"{peer[0]}:{peer[1]}" if isinstance(peer, tuple) and len(peer) >= 2 else str(peer)
                 response = await self.process_request_async(
                     line,
-                    context=MCPRequestContext(transport="tcp", peer=peer_name),
+                    context=MCPRequestContext(transport="tcp", peer=peer_name, protocol_version=negotiated),
                 )
+                negotiated = initialize_result_version(response) or negotiated
 
                 if response is not None:
                     payload = dumps(response) + "\n"
@@ -2264,7 +2561,7 @@ class AsyncMCPServer:
             except OverflowError:
                 await send_response("413 Payload Too Large")
                 return
-            except (ConnectionError, ValueError, UnicodeError, TimeoutError, IncompleteReadError) as exc:
+            except (ConnectionError, ValueError, UnicodeError, WaitTimeout, IncompleteReadError) as exc:
                 self.logger.warning("SSE: bad request from %s: %s", peer, exc)
                 await send_response("400 Bad Request")
                 return
@@ -2301,7 +2598,7 @@ class AsyncMCPServer:
                     await send_response("500 Internal Server Error", origin=allowed_origin)
                     return
                 if principal is None:
-                    await send_response("401 Unauthorized", origin=allowed_origin, extra_headers=(("WWW-Authenticate", "Bearer"),))
+                    await send_response("401 Unauthorized", origin=allowed_origin, extra_headers=(("WWW-Authenticate", self.www_authenticate_challenge()),))
                     return
                 try:
                     authorized = await self.authorize_request_async(principal, rpc_method=None, tool_name=None)
@@ -2314,7 +2611,7 @@ class AsyncMCPServer:
                     await send_response("500 Internal Server Error", origin=allowed_origin)
                     return
                 if not authorized:
-                    await send_response("403 Forbidden", origin=allowed_origin)
+                    await send_response("403 Forbidden", origin=allowed_origin, extra_headers=self._forbidden_headers(principal))
                     return
                 session_id = str(uuid4())
                 self.logger.info("SSE: new session %s from %s", session_id, peer)
@@ -2340,6 +2637,7 @@ class AsyncMCPServer:
                     pass
                 finally:
                     self._sse_sessions.pop(session_id, None)
+                    self._sse_session_versions.pop(session_id, None)
                     self._resource_session_subscriptions.pop(session_id, None)
                     self.logger.info("SSE: session %s closed", session_id)
                 return
@@ -2367,7 +2665,7 @@ class AsyncMCPServer:
                     await send_response("500 Internal Server Error", origin=allowed_origin)
                     return
                 if principal is None:
-                    await send_response("401 Unauthorized", origin=allowed_origin, extra_headers=(("WWW-Authenticate", "Bearer"),))
+                    await send_response("401 Unauthorized", origin=allowed_origin, extra_headers=(("WWW-Authenticate", self.www_authenticate_challenge()),))
                     return
                 session = self._sse_sessions.get(session_id) if session_id else None
                 if session is None:
@@ -2401,7 +2699,7 @@ class AsyncMCPServer:
                     await send_response("500 Internal Server Error", origin=allowed_origin)
                     return
                 if not authorized:
-                    await send_response("403 Forbidden", origin=allowed_origin)
+                    await send_response("403 Forbidden", origin=allowed_origin, extra_headers=self._forbidden_headers(principal))
                     return
                 if isinstance(request_obj, dict) and request_obj.get("method") in ("resources/subscribe", "resources/unsubscribe"):
                     request_obj["params"] = dict(params)
@@ -2411,7 +2709,10 @@ class AsyncMCPServer:
                     await send_response("404 Not Found", origin=allowed_origin)
                     return
                 sse_writer, _disconnect_event, write_lock, _owner = session
-                response = await self.process_request_async(request_data, context=MCPRequestContext(transport="sse", request_id=request_obj.get("id") if isinstance(request_obj, dict) else None, session_id=session_id, principal=principal.name if principal else None, peer=peer[0] if peer else None, headers=headers))
+                response = await self.process_request_async(request_data, context=MCPRequestContext(transport="sse", request_id=request_obj.get("id") if isinstance(request_obj, dict) else None, protocol_version=self._sse_session_versions.get(session_id), session_id=session_id, principal=principal.name if principal else None, peer=peer[0] if peer else None, headers=headers))
+                negotiated = initialize_result_version(response)
+                if negotiated:
+                    self._sse_session_versions[session_id] = negotiated
                 if response is not None:
                     response_json = dumps(response)
                     try:
@@ -2420,6 +2721,7 @@ class AsyncMCPServer:
                             await sse_writer.drain()
                     except (ConnectionError, OSError):
                         self._sse_sessions.pop(session_id, None)
+                        self._sse_session_versions.pop(session_id, None)
                         await send_response("404 Not Found", origin=allowed_origin)
                         return
                 await send_response("202 Accepted", origin=allowed_origin)
@@ -2532,7 +2834,7 @@ class AsyncMCPServer:
                     reader.readline(),
                     timeout=self.streamable_http_request_timeout_seconds,
                 )
-            except (TimeoutError, ConnectionError, OSError):
+            except (WaitTimeout, ConnectionError, OSError):
                 return False
             if not request_line:
                 return False
@@ -2556,7 +2858,7 @@ class AsyncMCPServer:
                         reader.readline(),
                         timeout=self.streamable_http_request_timeout_seconds,
                     )
-                except (TimeoutError, ConnectionError, OSError):
+                except (WaitTimeout, ConnectionError, OSError):
                     await send_response("400 Bad Request", force_close=True)
                     return False
                 total_header_bytes += len(line)
@@ -2638,7 +2940,7 @@ class AsyncMCPServer:
                     if content_length
                     else b""
                 )
-            except (IncompleteReadError, TimeoutError, ConnectionError, OSError):
+            except (IncompleteReadError, WaitTimeout, ConnectionError, OSError):
                 await send_response("400 Bad Request", origin=allowed_origin, force_close=True)
                 return False
 
@@ -2721,13 +3023,13 @@ class AsyncMCPServer:
             if principal is None:
                 await send_response(
                     "401 Unauthorized",
-                    www_authenticate="Bearer",
+                    www_authenticate=self.www_authenticate_challenge(),
                     origin=allowed_origin,
                 )
                 return keep_alive
 
             async def validated_session(
-                protocol_version: str,
+                protocol_version: str | None,
                 *,
                 required: bool,
             ) -> tuple[str, _AsyncStreamableHTTPSession] | None:
@@ -2744,7 +3046,7 @@ class AsyncMCPServer:
                 if session.principal != principal.name:
                     await send_response("403 Forbidden", origin=allowed_origin)
                     return None
-                if session.protocol_version != protocol_version:
+                if protocol_version is not None and session.protocol_version != protocol_version:
                     await send_json(protocol_version_error(protocol_version), "400 Bad Request", origin=allowed_origin)
                     return None
                 session.last_seen = monotonic()
@@ -2755,7 +3057,7 @@ class AsyncMCPServer:
                     await send_response("406 Not Acceptable", origin=allowed_origin)
                     return keep_alive
                 version = headers.get("mcp-protocol-version")
-                if version not in SUPPORTED_PROTOCOL_VERSIONS:
+                if version is not None and version not in SUPPORTED_PROTOCOL_VERSIONS:
                     await send_json(protocol_version_error(version), "400 Bad Request", origin=allowed_origin)
                     return keep_alive
                 session_id = headers.get("mcp-session-id")
@@ -2763,16 +3065,20 @@ class AsyncMCPServer:
                 if validated is None:
                     return keep_alive
                 _validated_id, session = validated
+                opening, resumed = self._streamable_http_stream_opening(session, session_id, headers.get("last-event-id"))
                 if session.writer is not None:
-                    await send_response("409 Conflict", origin=allowed_origin)
-                    return keep_alive
-                while True:
-                    try:
-                        session.queue.get_nowait()
-                    except QueueEmpty:
-                        break
-                session.disconnect_event.clear()
+                    if not resumed:
+                        await send_response("409 Conflict", origin=allowed_origin)
+                        return keep_alive
+                    # A resuming client has lost its old connection even if
+                    # the server has not noticed yet: replace it.
+                    self._disconnect_streamable_http_session(session)
+                # Each stream owns its queue and stop signal, so a replaced
+                # stream cannot consume or end its successor.
+                session.queue = Queue(maxsize=100)
+                session.disconnect_event = Event()
                 session.writer = writer
+                stream_queue, stream_closed = session.queue, session.disconnect_event
                 await send_response(
                     "200 OK",
                     content_type="text/event-stream",
@@ -2780,18 +3086,18 @@ class AsyncMCPServer:
                     extra_headers=(("Cache-Control", "no-cache"),),
                     streaming=True,
                 )
-                writer.write(b": connected\n\n")
+                writer.write(b": connected\n\n" + opening)
                 await writer.drain()
                 try:
-                    while not session.disconnect_event.is_set():
+                    while not stream_closed.is_set():
                         try:
                             payload = await wait_for(
-                                session.queue.get(),
+                                stream_queue.get(),
                                 timeout=self.streamable_http_keepalive_seconds,
                             )
-                        except TimeoutError:
+                        except WaitTimeout:
                             payload = b": keepalive\n\n"
-                        if session.disconnect_event.is_set() or session.writer is not writer:
+                        if stream_closed.is_set() or session.writer is not writer:
                             break
                         writer.write(payload)
                         await writer.drain()
@@ -2807,7 +3113,7 @@ class AsyncMCPServer:
 
             if method == "DELETE":
                 version = headers.get("mcp-protocol-version")
-                if version not in SUPPORTED_PROTOCOL_VERSIONS:
+                if version is not None and version not in SUPPORTED_PROTOCOL_VERSIONS:
                     await send_json(protocol_version_error(version), "400 Bad Request", origin=allowed_origin)
                     return keep_alive
                 validated = await validated_session(version, required=True)
@@ -2820,6 +3126,7 @@ class AsyncMCPServer:
                 self._streamable_http_sessions.pop(session_id, None)
                 self._disconnect_streamable_http_session(session)
                 self._resource_session_subscriptions.pop(session_id, None)
+                self._fail_elicitations(session_id)
                 self.logger.info("Streamable HTTP session %s deleted", session_id)
                 await send_response("200 OK", origin=allowed_origin)
                 return keep_alive
@@ -2847,7 +3154,7 @@ class AsyncMCPServer:
 
             rpc_method = request_obj.get("method")
             version = headers.get("mcp-protocol-version")
-            if rpc_method != "initialize" and version not in SUPPORTED_PROTOCOL_VERSIONS:
+            if rpc_method != "initialize" and version is not None and version not in SUPPORTED_PROTOCOL_VERSIONS:
                 await send_json(protocol_version_error(version), "400 Bad Request", origin=allowed_origin)
                 return keep_alive
             validated: tuple[str, _AsyncStreamableHTTPSession] | None = None
@@ -2859,11 +3166,16 @@ class AsyncMCPServer:
                 validated = await validated_session(version, required=False)
                 if headers.get("mcp-session-id") and validated is None:
                     return keep_alive
+                if validated is not None:
+                    version = validated[1].protocol_version
+                elif version is None:
+                    version = HTTP_DEFAULT_PROTOCOL_VERSION
 
             session_id = validated[0] if rpc_method != "initialize" and validated is not None else None
             is_response = rpc_method is None and "id" in request_obj and is_valid_jsonrpc_response(request_obj)
             is_notification = rpc_method is not None and "id" not in request_obj
             if is_response:
+                self._resolve_elicitation(session_id, request_obj)
                 await send_response("202 Accepted", origin=allowed_origin)
                 return keep_alive
             params = request_obj.get("params") if isinstance(request_obj.get("params"), dict) else {}
@@ -2883,7 +3195,7 @@ class AsyncMCPServer:
                 await send_response("500 Internal Server Error", origin=allowed_origin)
                 return keep_alive
             if not authorized:
-                await send_response("403 Forbidden", origin=allowed_origin)
+                await send_response("403 Forbidden", origin=allowed_origin, extra_headers=self._forbidden_headers(principal))
                 return keep_alive
             if session_id and rpc_method in ("resources/subscribe", "resources/unsubscribe"):
                 request_obj["params"] = dict(params)
@@ -2924,6 +3236,8 @@ class AsyncMCPServer:
                         last_seen=now,
                         disconnect_event=Event(),
                         queue=Queue(maxsize=100),
+                        events=self._new_sse_event_store(),
+                        client_capabilities=params.get("capabilities"),
                     )
                     self.logger.info("Streamable HTTP session %s created for %s", created_id, principal.name)
                     extra_headers = (("Mcp-Session-Id", created_id),)
@@ -2948,6 +3262,7 @@ class AsyncMCPServer:
     async def run_sse_async(self, host: str = "127.0.0.1", port: int = 0, allowed_origins: list[str] | None = None, max_request_bytes: int = 4 * 1024 * 1024) -> None:
         allowed_origins = allowed_origins or []
         self._sse_sessions: dict[str, tuple[StreamWriter, Event, Lock, str]] = {}
+        self._sse_session_versions: dict[str, str] = {}
         server = await start_server(lambda r, w: self._sse_handle_client(r, w, allowed_origins, max_request_bytes, host), host, port)
         addrs = [s.getsockname() for s in server.sockets]
         for addr in addrs:
@@ -3030,14 +3345,16 @@ class AsyncMCPServer:
                 self.logger.error("Error reading file %s: %s", args[0], e)
                 exit(1)
         else:
+            negotiated: str | None = None
             while True:
-                raw = await get_event_loop().run_in_executor(None, _stdin_bin.readline)
+                raw = await self._read_stdio_line()
                 if not raw:
                     break
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
-                response = await self.process_request_async(line, context=MCPRequestContext(transport="stdio"))
+                response = await self.process_request_async(line, context=MCPRequestContext(transport="stdio", protocol_version=negotiated))
+                negotiated = initialize_result_version(response) or negotiated
                 if response is not None:
                     payload = (dumps(response) + "\n").encode("utf-8")
                     _stdout_bin.write(payload)
